@@ -80,8 +80,8 @@ def _cdp_new_tab(port: int, url: str):
     try:
         path = f"/json/new?{urllib.parse.quote(url, safe='')}"
         info = _cdp_json(port, path, method="PUT", timeout=8)
-        if isinstance(info, dict):
-            return str(info.get("id") or "ok")
+        if isinstance(info, dict) and info.get("id"):
+            return str(info["id"])
         return None
     except Exception as e:
         log.debug("通过 CDP 新开标签失败：%s", e)
@@ -128,7 +128,7 @@ def _visible_windows_of(pid: int) -> list:
 
 def _focus_browser_window(profile_dir, pid_hint: int = 0,
                           tries: int = 10) -> bool:
-    """把本 profile 的浏览器窗口叫到最前面（最小化的先还原）。
+    """找到本 profile 的可见窗口并尝试还原、前置。
 
     【为什么必须做】
       标签页开出来还不够 —— 窗口可能最小化了、或被别的窗口压在后面。
@@ -164,8 +164,8 @@ def _focus_browser_window(profile_dir, pid_hint: int = 0,
                 try:
                     u32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
                     u32.BringWindowToTop(wintypes.HWND(hwnd))
-                    u32.SetForegroundWindow(wintypes.HWND(hwnd))
-                    log.info("已把浏览器窗口叫到前面（pid=%s）", pid)
+                    foreground = bool(u32.SetForegroundWindow(wintypes.HWND(hwnd)))
+                    log.info("已找到可见浏览器窗口（pid=%s，已前置=%s）", pid, foreground)
                     return True
                 except Exception as e:
                     last_err = str(e)
@@ -180,7 +180,7 @@ import urllib.parse  # noqa: E402
 
 
 def open_in_own_profile(url: str, reuse: bool = True) -> dict:
-    """用组件自己的 Edge profile 打开链接。
+    """用组件自己的 Chromium 浏览器配置打开链接。
 
     返回 ``{ok, how}``：
       - ``how='reused'``  复用已在跑的 Edge，新开标签
@@ -196,14 +196,11 @@ def open_in_own_profile(url: str, reuse: bool = True) -> dict:
     prof = config.BROWSER_PROFILE_DIR
     config.ensure_dirs()
 
-    #  ⓪ 先确认 Edge 在不在。不在就别装模作样往下走 ——
-    #    明确回报「没有 Edge」，让界面能如实告诉用户
-    #    「已改用系统默认浏览器打开，需要重新登录」，
-    #    而不是静默降级、让用户以为「怎么又要我登录一次」。
+    # 保留 no_edge 返回值供旧调用者判断，实际探测支持全部配置的浏览器。
     if edge.find_edge() is None:
-        log.warning("没找到 Microsoft Edge，无法用自带登录态打开：%s", url[:120])
+        log.warning("没找到可用的 Chromium 浏览器")
         return {"ok": False, "how": "no_edge",
-                "error": "没找到 Microsoft Edge"}
+                "error": "没找到可用的 Chromium 浏览器"}
 
     # ① 已经在跑？先看它是不是**无头**实例
     if reuse:
@@ -217,34 +214,35 @@ def open_in_own_profile(url: str, reuse: bool = True) -> dict:
                 #    一个看不见的浏览器里：用户只看到「说打开了、屏幕没反应」。
                 #    同一个 user-data-dir 不能同时存在两个实例（Chromium 单实例锁），
                 #    所以必须先把无头实例收掉，再起一个可见窗口。
-                log.info("已在跑的 Edge 是无头实例（没有窗口），先收掉，"
-                         "改起一个可见窗口 —— 否则标签开在看不见的浏览器里")
+                log.info("正在将组件浏览器切换为可见窗口")
                 try:
                     from app import cdp  # noqa: PLC0415
                     cdp.close_profile_browser(prof, timeout=12)
                 except Exception as e:
-                    log.warning("收掉无头 Edge 失败（继续尝试启动）：%s", e)
+                    log.warning("组件浏览器切换失败：%s", e)
+                if edge.is_edge_running(prof):
+                    return {"ok": False, "how": "error",
+                            "error": "组件浏览器仍在后台运行，暂时无法打开可见窗口"}
             else:
                 tid = _cdp_new_tab(port, url)
                 if tid:
                     _cdp_activate(port, tid)
                     #  窗口可能最小化或被压在后面 —— 必须叫到前面，
                     #  否则用户看到的现象跟「没打开」一样。
-                    focused = _focus_browser_window(prof)
-                    log.info("在已开窗口里新开标签：%s（已前置=%s）",
-                             url[:120], focused)
-                    return {"ok": True, "how": "reused", "port": port,
-                            "focused": focused}
+                    visible = _focus_browser_window(prof)
+                    if visible:
+                        return {"ok": True, "how": "reused", "port": port, "focused": visible}
+                    return {"ok": False, "how": "error", "error": "未找到组件浏览器的可见窗口"}
                 log.warning("复用已有窗口失败，改为新开一个窗口")
 
     # ② 没在跑（或刚收掉无头实例）→ 起一个可见窗口，带上我们的 profile
     try:
         p = edge.launch_edge(prof, headless=False, url=url, debug_port=True)
         pid = int(getattr(p, "pid", 0) or 0)
-        focused = _focus_browser_window(prof, pid_hint=pid)
-        log.info("启动 Edge（自带登录态，可见窗口）打开：%s（已前置=%s）",
-                 url[:120], focused)
-        return {"ok": True, "how": "launched", "focused": focused}
+        visible = _focus_browser_window(prof, pid_hint=pid)
+        if visible:
+            return {"ok": True, "how": "launched", "focused": visible}
+        return {"ok": False, "how": "error", "error": "未找到组件浏览器的可见窗口"}
     except Exception as e:
         log.warning("用自带 profile 打开失败：%s", e)
         return {"ok": False, "how": "error", "error": str(e)}

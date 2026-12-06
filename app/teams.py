@@ -120,27 +120,27 @@ def safe_url(url: str, *, allow_teams: bool = True) -> str:
         return ""
     try:
         u = urlparse(url)
-    except Exception:
+        port = u.port
+    except ValueError:
         return ""
 
     if u.scheme != "https":
         return ""
-    if u.port or u.username or u.password:
+    if port is not None or u.username is not None or u.password is not None:
         return ""
 
     host = (u.hostname or "").lower()
     if not host:
         return ""
 
-    if allow_teams and host in TS_HOSTS:
-        pass                      # Teams 自己的页面链接
-    elif any(host == h.lstrip(".") or host.endswith(h) for h in ATTACH_HOSTS):
-        pass                      # 附件域名
-    else:
+    if host in TS_HOSTS and not allow_teams:
+        return ""
+    if not any(host == h.lstrip(".") or (h.startswith(".") and host.endswith(h))
+               for h in ATTACH_HOSTS):
         return ""
 
     if has_auth_params(url):
-        log.warning("拒绝带授权参数的链接：%s", url[:80])
+        log.warning("拒绝带授权参数的链接（来源：%s）", host)
         return ""
 
     return url

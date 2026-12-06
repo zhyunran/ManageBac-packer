@@ -1,6 +1,6 @@
-﻿param(
+param(
     [switch]$Apply,
-    [string]$NewExe = "C:\Users\zyr71\Desktop\MBPK\ManageBac-packer-v0.5.1\dist\ManageBac-packer.exe",
+    [string]$NewExe = (Join-Path $PSScriptRoot "..\dist\ManageBac-packer.exe"),
     [string]$Target = "$env:LOCALAPPDATA\ManageBac-packer"
 )
 

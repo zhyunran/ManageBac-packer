@@ -41,6 +41,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -565,8 +566,9 @@ def personal_roots(page, site_path: str = "") -> list[str]:
     """
     from urllib.parse import unquote as _uq
 
-    #  个人盘所有者 —— EC 名单是 Emerson 发的，盘是他的
-    base = "/personal/emerson_miller_beijing101id_com/Documents"
+    base = os.environ.get("MBPK_SHAREPOINT_PERSONAL_ROOT", "").strip().rstrip("/")
+    if not re.fullmatch(r"/personal/[\w.-]+/Documents", base):
+        return []
 
     roots: list[str] = [base]
 
@@ -1007,6 +1009,8 @@ def find_in_personal(page, filename: str, *, site_path: str = "",
         return {"ok": False, "note": "文件名为空"}
 
     roots = personal_roots(page, site_path)
+    if not roots:
+        return {"ok": False, "note": "未配置可用的个人盘目录"}
 
     #  ★ 先把页面挪到个人盘 —— 不然下面的 fetch 会被同源策略拦掉
     landed = goto_personal(page, roots[0])
@@ -1123,11 +1127,10 @@ def _self_test() -> int:
     print("  SharePoint 下载模块自测（离线部分）")
     print("=" * 62)
 
-    real = ("EC Roster 9.18.pdf\n"
+    sample = ("EC Roster 9.18.pdf\n"
             "https://beijing101-my.sharepoint.com/:b:/g/personal/"
-            "emerson_miller_beijing101id_com/IQBNYX8JVPurSrAoGx6TL_r0AaxgWq"
-            "E1tCwo5Vz5_PqbGLg?e=g8d103")
-    g = link_from_label(real)
+            "example_user_example_com/example-share?e=example")
+    g = link_from_label(sample)
     chk(g and g["name"] == "EC Roster 9.18.pdf", "拆出文件名（真实 label）")
     chk(g and g["url"].startswith("https://beijing101-my.sharepoint.com/:b:"),
         "拆出链接（真实 label）")
@@ -1175,7 +1178,11 @@ def _self_test() -> int:
     #  ── 个人盘目录推算 ──
     site = ("/sites/Beijing101HighSchool/Shared Documents/"
             "ENGLISH CORNER ROSTER/EC Roster 9.22 2.pdf")
-    roots = personal_roots(None, site)
+    from unittest.mock import patch
+
+    with patch.dict(os.environ, {"MBPK_SHAREPOINT_PERSONAL_ROOT": "/personal/example_user/Documents"}):
+        roots = personal_roots(None, site)
+        chk(personal_roots(None, "") == [roots[0]], "没线索 → 只给 Documents 根")
     chk(len(roots) >= 2, f"能从站点库路径推出个人盘目录（{len(roots)} 个）")
     chk(roots[0].endswith("/Documents"), "第一个是 Documents 根")
     chk(any("ENGLISH CORNER ROSTER" in r for r in roots),
@@ -1183,9 +1190,6 @@ def _self_test() -> int:
     chk(all(r.startswith("/personal/") for r in roots),
         "全是以 /personal/ 开头")
     chk(len(roots) == len(set(roots)), "目录去重")
-    #  没有线索时至少要有根目录
-    chk(personal_roots(None, "") == [roots[0]],
-        "没线索 → 只给 Documents 根")
 
     #  ── UniqueId 校验 ──
     chk(GUID_RE.match("097f614d-fb54-4aab-b028-1b1e932ffaf4") is not None,

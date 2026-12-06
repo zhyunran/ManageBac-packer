@@ -32,6 +32,7 @@ import logging
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import cdp, config, teams
 
@@ -518,164 +519,214 @@ def _scroll_up(rounds: int = 8, budget_sec: int = 90) -> dict:
 # ══════════════════════════════════════════════════════════════════
 
 #  进程内缓存 CDP 连接，避免每次读都重连（重连要几秒）
-_CDP_CACHE: dict = {"cdp": None, "port": 0, "at": 0.0}
-_CDP_TTL = 120.0        # 连接缓存 2 分钟
+_CDP_CACHE: dict = {"cdp": None, "port": 0}
+_PAGE_TARGET: tuple[Path, cdp.Page] | None = None
+_BROWSER_TIMEOUT = 12.0
+_STEP_TIMEOUT = 2.0
 
 
-def _connect(force_new: bool = False):
-    """连到我们自己的 Edge，返回 (CDP 对象, 端口)。
+def _remaining(deadline: float, cap: float = _STEP_TIMEOUT) -> float:
+    return min(cap, max(0.0, deadline - time.monotonic()))
 
-    没在跑就启动一个（原生 Edge，不是 Playwright）。
-    """
-    from . import cdp as _cdp
-    from . import config, edge, teams_guard
 
+def _connect(force_new: bool = False, *, deadline: float | None = None):
+    """复用当前调试端口；冷启动与连接共享同一截止时间。"""
+    from . import edge, teams_guard
+
+    if deadline is None:
+        deadline = time.monotonic() + _BROWSER_TIMEOUT
     prof = config.BROWSER_PROFILE_DIR
+    port = edge.read_devtools_port(prof)
+    if not force_new and port and _CDP_CACHE["cdp"] and port == _CDP_CACHE["port"]:
+        return _CDP_CACHE["cdp"], port
 
-    #  ① 复用缓存
-    now = time.time()
-    if (not force_new and _CDP_CACHE["cdp"]
-            and now - _CDP_CACHE["at"] < _CDP_TTL):
-        return _CDP_CACHE["cdp"], _CDP_CACHE["port"]
+    def connect(port):
+        timeout = _remaining(deadline)
+        if not timeout:
+            raise TimeoutError("连接 Teams 浏览器超时")
+        client = cdp.CDP(port, connect_timeout=timeout)
+        previous = _CDP_CACHE["cdp"]
+        _CDP_CACHE.update(cdp=client, port=port)
+        if previous and previous is not client:
+            previous.close(timeout=_remaining(deadline, .2))
+        return client, port
 
-    running = bool(edge.read_devtools_port(prof)) and edge.is_edge_running(prof)
+    if port and _remaining(deadline):
+        try:
+            return connect(port)
+        except Exception:
+            log.debug("已有 Teams 调试端口暂不可用", exc_info=True)
 
-    #  ② 已经在跑 → 直接连
-    if running:
+    if not _remaining(deadline):
+        raise TimeoutError("连接 Teams 浏览器超时")
+    if not port:
+        try:
+            teams_guard.harden_profile(prof)
+        except Exception:
+            log.debug("写入 Teams 网页版设置失败", exc_info=True)
+
+    edge.launch_edge(prof, headless=False, url=TEAMS_URL, debug_port=True, close_stale=False)
+    while _remaining(deadline):
         port = edge.read_devtools_port(prof)
-        try:
-            c = _cdp.CDP(port)
-            _CDP_CACHE.update(cdp=c, port=port, at=now)
-            return c, port
-        except Exception as e:
-            log.debug("连已有 Edge 失败（%s），尝试重启", e)
-
-    #  ③ 没在跑 → 启动前先拉黑 Teams 协议。
-    #     必须在启动**之前**写：该配置只在浏览器启动时读一次，
-    #     而且 Edge 运行中退出时会把内存里的旧值写回去。
-    if not running:
-        try:
-            r = teams_guard.harden_profile(prof)
-            if not r.get("ok"):
-                log.debug("写协议黑名单没成功：%s", r.get("why"))
-        except Exception as e:
-            log.debug("协议黑名单异常：%s", e)
-
-    #  ④ 启动原生 Edge
-    edge.launch_edge(prof, headless=False, url=TEAMS_URL, debug_port=True)
-    port = edge.wait_for_devtools(prof, timeout=60)
-    c = _cdp.CDP(port)
-    _CDP_CACHE.update(cdp=c, port=port, at=now)
-    return c, port
-
-
-def _pick_page(cdp_obj=None):
-    """在已打开的标签里找一个 Teams 页面，返回 Page 句柄。
-
-    注意 CDP.attach() 返回的是 **session_id**（字符串），
-    要自己包成 Page 才能调 eval。这一步以前漏了 ——
-    表现为「拿到了对象但没有 eval 方法」。
-    """
-    from .cdp import Page as _Page
-    try:
-        c = cdp_obj or _connect()[0]
-        tgts = c.targets()
-    except Exception as e:
-        log.debug("列出标签失败：%s", e)
-        return None
-    for t in tgts:
-        #  只认真正的页面 —— service_worker / worker 也有 teams 域名，
-        #  之前误选过它，导致 eval 报「Uncaught」什么都读不到。
-        if t.get("type") != "page":
-            continue
-        url = (t.get("url") or "").lower()
-        if any(h in url for h in TEAMS_HOSTS):
+        if port:
             try:
-                sid = c.attach(t["targetId"])
-                return _Page(c, sid, t["targetId"])
+                return connect(port)
             except Exception:
-                continue
-    return None
+                log.debug("Teams 浏览器端口尚未就绪", exc_info=True)
+        time.sleep(_remaining(deadline, .20))
+    raise TimeoutError("Teams 浏览器未在时限内启动")
 
 
-def _get_page(wait_ready_sec: int = 90):
-    """拿到一个可用的 Teams 页面（必要时打开/等待）。"""
-    _connect()
-    page = _pick_page()
-    if page is not None:
-        return page
+def _get_page(wait_ready_sec: float = _BROWSER_TIMEOUT, *, deadline: float | None = None):
+    """取得一个目标句柄，登录重定向后继续使用同一个标签。"""
+    global _PAGE_TARGET
 
-    #  没有 Teams 标签 → 新开一个。
-    #  CDP.create() 返回 (target_id, session_id)，
-    #  但这里统一走 _pick_page 拿 Page 句柄（保持一致）。
+    expires = time.monotonic() + wait_ready_sec
+    if deadline is not None:
+        expires = min(expires, deadline)
+    prof = config.BROWSER_PROFILE_DIR
     try:
-        c, _port = _connect()
-        c.create(TEAMS_URL)
-        time.sleep(2.5)             # 等标签建好、URL 就位
-        return _pick_page(c)
+        client, _ = _connect(deadline=expires)
+        try:
+            targets = client.targets(timeout=_remaining(expires))
+        except Exception:
+            client, _ = _connect(force_new=True, deadline=expires)
+            targets = client.targets(timeout=_remaining(expires))
+
+        tabs = [target for target in targets if target.get("type") == "page"]
+        remembered = _PAGE_TARGET[1] if _PAGE_TARGET and _PAGE_TARGET[0] == prof else None
+        target = next((t for t in tabs if remembered and t.get("targetId") == remembered.tid), None)
+        if target:
+            url = urlsplit(target.get("url") or "")
+            host = url.hostname or ""
+            if (host not in {*TEAMS_HOSTS, "login.microsoftonline.com", "login.live.com", "login.microsoft.com"}
+                and not (host.startswith("adfs.") or "/oauth2/" in url.path or url.scheme == "about")):
+                target = None
+            elif remembered and remembered.cdp is client:
+                return remembered
+        if target is None:
+            target = next((
+                t for t in tabs if urlsplit(t.get("url") or "").hostname in TEAMS_HOSTS
+            ), None)
+        if target:
+            target_id = target["targetId"]
+            session_id = client.attach(target_id, timeout=_remaining(expires))
+        else:
+            target_id, session_id = client.create(TEAMS_URL, deadline=expires)
+        page = cdp.Page(client, session_id, target_id, deadline=expires)
+        _PAGE_TARGET = prof, page
+        return page
     except Exception as e:
-        log.warning("打开 Teams 标签失败：%s", e)
+        log.debug("Teams 标签暂不可用：%s", type(e).__name__)
         return None
 
 
-def open_teams(headless: bool = False) -> bool:
-    """打开 Teams 窗口（复用已开的；没有就新开一个）。
+def browser_is_headless(page) -> bool:
+    """浏览器运行在抓取模式时，激活标签不会产生可见窗口。"""
+    version = getattr(getattr(page, "cdp", None), "version", {})
+    return any("headless" in str(version.get(key, "")).lower() for key in ("User-Agent", "Browser"))
 
-    用的是原生 Edge，和你自己双击打开的一模一样。
-    """
+
+def activate_page(page, *, deadline: float | None = None) -> bool:
+    if browser_is_headless(page):
+        return False
+    timeout = _STEP_TIMEOUT if deadline is None else _remaining(deadline)
+    if timeout <= 0:
+        return False
     try:
-        return _get_page() is not None
-    except Exception as e:
-        log.warning("打开 Teams 失败：%s", e)
+        page.cdp.send("Target.activateTarget", {"targetId": page.tid}, timeout=timeout)
+        return True
+    except Exception:
         return False
 
 
-def wait_teams_ready(timeout: int = 90, quiet: bool = False) -> dict:
-    """等 Teams 界面**真的**出来（消息列表可读）。
+def open_teams(headless: bool = False) -> bool:
+    """打开组件浏览器中的可见 Teams，或激活已有 Teams 标签。"""
+    page = _get_page()
+    if page is None:
+        return False
+    if headless:
+        return True
+    if browser_is_headless(page):
+        from . import opener
 
-    Teams 首次加载或换 profile 后要重建索引，可能要 1~2 分钟。
-    返回 {ok, waited, reason}。
-    """
+        # 只有用户明确打开 Teams / EC 时才把共用的无头浏览器换成可见窗口。
+        return bool(opener.open_in_own_profile(TEAMS_URL).get("ok"))
+    return activate_page(page)
+
+
+_JS_SESSION_STATE = r"""
+() => {
+  const host = location.hostname.toLowerCase();
+  if (['login.microsoftonline.com','login.live.com','login.microsoft.com'].includes(host) ||
+      host.startsWith('adfs.') || location.pathname.includes('/oauth2/')) {
+    const prompts = '#i0116,#i0118,#idDiv_PWD_UsernameExample,#idDiv_SAOTCS_Proofs,'
+      + '#idDiv_SAOTCC_Description,#tilesHolder,.table[role="listbox"],'
+      + 'input[type="password"],input[type="email"],input[autocomplete="one-time-code"],'
+      + '#KmsiCheckboxField,#service_exception_message';
+    const controls = [...document.querySelectorAll(prompts)];
+    return controls.some(el => el.getClientRects().length > 0) ? 'sign-in' : 'auth-loading';
+  }
+  if (location.pathname.includes('/launcher') ||
+      document.getElementById('openTeamsClientInBrowser')) return 'launcher';
+  const authBanner = document.querySelector('[data-tid^="banner-notification-action-auth-banner-"]');
+  if (authBanner?.getClientRects().length) return 'reauth';
+  const shell = '[data-tid="app-bar"],[data-tid="channel-list"],[data-tid="message-pane-body"],'
+    + '[data-tid="teams-grid-view"],[data-tid$="-team-card"],[data-tid="chat-pane-message"],'
+    + '[data-tid="channel-pane-message"]';
+  if (document.querySelector(shell)) return 'ready';
+  if (host.includes('teams.') && [...document.querySelectorAll('button,a')].some(el =>
+    el.getClientRects().length && /^(登录|登录到 Teams|sign in|sign in to teams)$/i
+      .test((el.getAttribute('aria-label') || el.innerText || '').trim()))) return 'sign-in';
+  return 'loading';
+}
+"""
+
+
+def session_state(page, *, deadline: float | None = None) -> str:
+    timeout = _STEP_TIMEOUT if deadline is None else _remaining(deadline)
+    if timeout <= 0:
+        return "unavailable"
+    try:
+        return str(page.eval(_JS_SESSION_STATE, timeout=timeout) or "loading")
+    except Exception:
+        return "unavailable"
+
+
+def wait_teams_ready(timeout: float = _BROWSER_TIMEOUT, quiet: bool = False, *,
+                     page=None, deadline: float | None = None, stop=None) -> dict:
+    """短轮询同一个标签。遇到需要用户输入的登录页即结束尝试。"""
     from . import teams_guard
 
-    t0 = time.time()
-    last_log = 0.0
-    guard_at = 0.0
-    while time.time() - t0 < timeout:
-        page = _pick_page()
-        if page is not None:
-            #  ★ 每 4 秒清一次场 —— 中转页退回、横幅点掉。
-            #    不清的话「等界面就绪」会一直等不到东西，看着就像卡死。
-            now = time.time()
-            if now - guard_at > 4:
-                guard_at = now
-                try:
-                    g = teams_guard.guard(page, TEAMS_URL, quiet=quiet)
-                    if g.get("recovered") and not quiet:
-                        log.info("检测到桌面版中转页，已退回网页版")
-                except Exception:
-                    pass
-
-            try:
-                n = page.eval(
-                    "document.querySelectorAll("
-                    "'[data-tid=\"chat-pane-message\"],"
-                    "[data-tid=\"channel-post\"],"
-                    "[data-tid=\"channel-pane-message\"],"
-                    "[role=\"listitem\"],"
-                    "[contenteditable=\"true\"]').length"
-                ) or 0
-                if isinstance(n, (int, float)) and n > 0:
-                    return {"ok": True, "waited": int(time.time() - t0)}
-            except Exception:
-                pass
-        el = time.time() - t0
-        if not quiet and el - last_log > 15:
-            last_log = el
-            log.info("等待 Teams 界面就绪…（%.0f 秒）", el)
-        time.sleep(2)
-    return {"ok": False, "waited": int(time.time() - t0),
-            "reason": "等待超时，Teams 界面还没加载出来"}
+    started = time.monotonic()
+    expires = min(started + timeout, deadline) if deadline is not None else started + timeout
+    page = page or _get_page(deadline=expires)
+    state = "unavailable"
+    recovered = False
+    if page is not None:
+        while _remaining(expires):
+            if stop and stop(0):
+                break
+            state = session_state(page, deadline=expires)
+            if state in {"ready", "sign-in", "reauth"}:
+                break
+            if state == "launcher" and not recovered:
+                teams_guard.recover_from_launcher(page, TEAMS_URL, quiet=quiet, deadline=expires)
+                recovered = True
+            delay = _remaining(expires, .35)
+            if stop:
+                if stop(delay):
+                    break
+            else:
+                time.sleep(delay)
+    waited = time.monotonic() - started
+    reason = {
+        "sign-in": "Teams 需要登录",
+        "reauth": "Teams 网页要求重新登录",
+        "unavailable": "Teams 浏览器暂时不可用",
+    }.get(state, "Teams 界面还没加载出来")
+    return {"ok": state == "ready", "state": state, "waited": round(waited, 2),
+            "reason": "" if state == "ready" else reason}
 
 
 def read_page(wait_sec: int = 6) -> dict:

@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 log = logging.getLogger("config")
@@ -77,15 +78,13 @@ def _pick_writable_root() -> Path:
     for d in candidates:
         try:
             d.mkdir(parents=True, exist_ok=True)
-            probe = d / ".write_test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
+            with tempfile.TemporaryFile(dir=d, prefix=".mbpk-write-") as probe:
+                probe.write(b"ok")
             return d
         except Exception:
             continue
 
     # 理论上到不了这里；真到了就用临时目录兜底，至少能跑起来
-    import tempfile
     return Path(tempfile.gettempdir()) / "ManageBac-packer"
 
 
@@ -284,7 +283,12 @@ AUTO_LOGIN_ALLOW_POPUP = True
 
 # 自动登录的最短间隔（秒）。防止失败后反复重试触发风控/锁号。
 # 登录失败时**一定会退避**，这里是最小值。
-AUTO_LOGIN_MIN_GAP = 10 * 60
+#  ★ 0.6.0：重试间隔从 30/10 分钟统一改成 5 分钟 ★
+#    原来是「失败越多等越久」，最长退到 60 分钟 ——
+#    课表的 token 每天都会到期，一旦碰上网络抖动就要干等半小时，
+#    期间怎么点都像没反应。现在固定 5 分钟重试一次。
+#    风控风险由 autologin 的失败计数兜底：连续失败会记录并按 5 分钟收敛。
+AUTO_LOGIN_MIN_GAP = 5 * 60
 
 # ---------- Teams 抓取（0.5.1）----------
 # 增量抓取 + 历史合并总开关。
@@ -307,31 +311,17 @@ TEAMS_INCREMENTAL = True
 #  环境变量 MBPK_BROWSER 可覆盖（不用改文件）。
 BROWSER = os.environ.get("MBPK_BROWSER", "auto")
 
-#  是否复用**日常浏览器的登录态**（而不是程序自己的独立 profile）。
-#  True  → 直接把系统上那个浏览器的 User Data 目录交给 CDP 用，
-#          你在 Chrome 里登过 Teams，程序就能直接用同一份登录态。
-#          代价：① 该浏览器必须先完全退出（否则它会把新进程转手给已开实例）；
-#                ② 程序的缓存/会话会和日常浏览写在一起。
-#  False → 用 data/browser-profile（独立、干净，但需要在新 profile 里登录一次）。
-BROWSER_REUSE_PROFILE = (
-    os.environ.get("MBPK_BROWSER_REUSE_PROFILE", "").strip().lower()
-    in ("1", "true", "yes", "on")
-)
-
 #  ★ 也支持用文件配置，免得逼用户去设环境变量 ★
-#    data/browser.json：
-#        {"browser": "chrome", "reuse_profile": true}
+#    data/browser.json：{"browser": "chrome"}
+#    旧配置的 reuse_profile 键可保留，浏览器始终使用组件自己的数据目录。
 #    环境变量优先级更高（临时试验用）。
 try:
     _bf = (DATA_DIR / "browser.json")
     if _bf.is_file():
-        import json as _json
-        _bd = _json.loads(_bf.read_text(encoding="utf-8")) or {}
+        _bd = json.loads(_bf.read_text(encoding="utf-8")) or {}
         if isinstance(_bd, dict):
             if not os.environ.get("MBPK_BROWSER") and _bd.get("browser"):
                 BROWSER = str(_bd["browser"]).strip()
-            if _bd.get("reuse_profile") is not None:
-                BROWSER_REUSE_PROFILE = bool(_bd["reuse_profile"])
 except Exception:
     pass
 

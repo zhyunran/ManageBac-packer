@@ -78,9 +78,7 @@ log = logging.getLogger("mb")
 from app import crashlog as _crash        # noqa: E402
 
 _crash.install(log)
-#  ★ 先读上次、再写本次 ★ begin_run() 内部保证顺序，
-#    直接调 previous_crash() 会读到刚写的自己（每次启动都误报）。
-_PREV_CRASH = _crash.begin_run()          # 上次是否异常退出（启动完再提示）
+_PREV_CRASH = None  # 只由持有单实例锁的界面进程登记运行状态
 
 #  单文件包每次启动都会解包到 %TEMP%/_MEIxxx，被强杀时不会自删。
 #  启动顺手清掉一小时以前的（跳过本进程自己的，否则会把自己删掉）。
@@ -170,6 +168,14 @@ def _digest_history(digest_mod) -> list:
     return rows
 
 
+def _accepts_force(fn) -> bool:
+    try:
+        import inspect
+        return "force" in inspect.signature(fn).parameters
+    except Exception:
+        return False
+
+
 class Api:
     """暴露给前端 JS 的接口。
 
@@ -193,6 +199,8 @@ class Api:
         self._served = False          # 前端是否已经成功拿到过数据
         self._relogging = False       # 是否正在自动重新登录
         self._teams_syncing = False    # Teams 是否正在同步
+        from secrets import token_urlsafe
+        self._tm_read_token = token_urlsafe(32)
 
     # ---- 数据 ----
     def get_data(self):
@@ -515,6 +523,8 @@ class Api:
 
     def teams_open(self):
         """打开 Teams 窗口让你登录（只做一次）。"""
+        if not self._teams_claim("open"):
+            return {"ok": False, "error": self._teams_busy("open") or "正在打开 Teams"}
         try:
             from app import teams_reader
             ok = teams_reader.open_teams(headless=False)
@@ -522,6 +532,8 @@ class Api:
         except Exception as e:
             log.warning("打开 Teams 失败：%s", e)
             return {"ok": False, "error": str(e)}
+        finally:
+            self._teams_release()
 
     #  ── Teams 操作互斥闸 ──
     #  全量收取 / 单页同步 / EC 名单下载 **共用同一个浏览器页面**。
@@ -529,7 +541,9 @@ class Api:
     #  互不认识 —— 实测踩中：全量收取正在翻频道时点了「同步」，
     #  同步读到加载到一半的页面，报「没有识别到消息」。
     #  所以加一道「谁在占用」的总闸：后来者拿到明白话，而不是误报。
-    _TEAMS_OP_NAMES = {"crawl": "全量收取", "sync": "同步", "ec": "EC 名单下载"}
+    _TEAMS_OP_NAMES = {"crawl": "读取 Teams", "sync": "同步", "ec": "EC 名单下载",
+                       "attachment": "下载附件", "open": "打开 Teams"}
+    _TEAMS_OP_LOCK = threading.Lock()
 
     def _teams_busy(self, me: str):
         """别的 Teams 操作正在跑 → 返回给用户看的提示；空闲 → None。"""
@@ -538,7 +552,30 @@ class Api:
             name = self._TEAMS_OP_NAMES.get(who, who)
             return (f"正在{name}，等它跑完再试"
                     f"（这几个功能共用同一个 Teams 页面，同时跑会互相踩）")
+        if me in {"open", "ec"} and getattr(self, "_ec_pdf_index_active", False):
+            return "正在读取 EC 名单 PDF，停止收取或等它完成后再打开组件浏览器"
         return None
+
+    def _teams_claim(self, operation: str) -> bool:
+        with self._TEAMS_OP_LOCK:
+            if getattr(self, "_teams_op", None) or (
+                operation == "open" and (
+                    getattr(self, "_teams_attachment", False) or
+                    getattr(self, "_ec_pdf_index_active", False)
+                )
+            ) or (
+                operation == "ec" and getattr(self, "_ec_pdf_index_active", False)
+            ):
+                return False
+            if operation == "crawl":
+                from app import teams_crawl
+                teams_crawl.clear_cancel()
+            self._teams_op = operation
+            return True
+
+    def _teams_release(self) -> None:
+        with self._TEAMS_OP_LOCK:
+            self._teams_op = None
 
     def teams_sync(self, rounds=8):
         """同步一次（往回翻 → 读页面 → 分类 → 存本地）。
@@ -551,11 +588,10 @@ class Api:
         """
         if getattr(self, "_teams_syncing", False):
             return {"ok": True, "already": True}
-        busy = self._teams_busy("sync")
-        if busy:
-            return {"ok": False, "busy": True, "reason": busy}
+        if not self._teams_claim("sync"):
+            return {"ok": False, "busy": True,
+                    "reason": self._teams_busy("sync") or "Teams 操作仍在进行"}
         self._teams_syncing = True
-        self._teams_op = "sync"
 
         try:
             n = max(1, min(int(rounds or 8), 40))
@@ -575,7 +611,7 @@ class Api:
                 box.update({"ok": False, "reason": str(e)})
             finally:
                 self._teams_syncing = False
-                self._teams_op = None
+                self._teams_release()
 
         t = threading.Thread(target=work, daemon=True)
         t.start()
@@ -600,9 +636,10 @@ class Api:
         """
         try:
             from app import teams_crawl
-            items = teams_crawl.all_messages(keyword or "", date or "",
-                                             channel or "", team or "")
-            if items:
+            data = teams_crawl.load()
+            if teams_crawl.stats(data)["ready"]:
+                items = teams_crawl.all_messages(keyword or "", date or "",
+                                                 channel or "", team or "", data=data)
                 return {"ok": True, "items": items, "total": len(items),
                         "source": "crawl"}
         except Exception as e:
@@ -610,8 +647,7 @@ class Api:
 
         try:
             from app import teams
-            items = teams.all_messages(keyword or "", date or "",
-                                       channel or "")
+            items = teams.all_messages(keyword or "", date or "", channel or "") if not team else []
             return {"ok": True, "items": items, "total": len(items),
                     "source": "single"}
         except Exception as e:
@@ -628,68 +664,104 @@ class Api:
             return {"ok": False, "at": "", "nTeams": 0, "nChannels": 0,
                     "nPosts": 0, "nReplies": 0, "teams": [], "error": str(e)}
 
-    def tm_crawl(self, scroll=10, deep=False):
-        """全量抓取：所有团队 → 所有频道 → 消息。
+    def tm_read_token(self):
+        """授权当前 WebView 读取回环 Teams API。"""
+        return {"ok": True, "token": self._tm_read_token}
 
-        这个函数**不需要你在 Teams 里点任何东西** ——
-        程序自己进每个团队收集频道，再用深度链接逐个频道取数。
+    def tm_snapshot(self, include_items=True):
+        """频道目录可先取元数据，进入帖子或文件时再读取正文。"""
+        from app import teams, teams_crawl
 
-        17 个频道实测约 280 秒，所以放后台线程跑，界面不卡。
+        catalog_revision = getattr(self, "_tm_catalog_revision", 0)
+        archive_revision = getattr(self, "_tm_archive_revision", 0)
+        data = teams_crawl.load()
+        stats = teams_crawl.stats(data)
+        status = teams.status()
+        source = "crawl" if stats["ready"] else "single" if status.get("ready") else ""
+        items = []
+        if include_items and stats["ready"]:
+            items = teams_crawl.all_messages(data=data)
+            if not items and status.get("ready") and not any(
+                c.get("checkedAt") for t in stats["teams"] for c in t["channels"]
+            ):
+                items = teams.all_messages()
+        elif include_items and source == "single":
+            items = teams.all_messages()
+        return {"ok": True, "source": source, "items": items, "itemsLoaded": bool(include_items),
+                "stats": stats, "status": status, "catalogRevision": catalog_revision,
+                "archiveRevision": archive_revision}
 
-        ★ deep=True 是**深度归档**：
-          默认的抓取是增量的 —— 每个频道滚到「整屏都是抓过的消息」就停，
-          所以本地缓存只攒「程序运行时出现过的新消息」。
-          代价是老消息永远进不来：搜「林里」搜不到某条 9 月的老消息，
-          不是因为搜索坏了，是它从没被抓过。
+    def tm_crawl(self, scroll=10, deep=False, team_key="", channel_key="", catalog_only=False):
+        """通过桥接工作线程收取 Teams 全部频道或所选频道。"""
+        from app import teams_crawl
 
-          deep 模式会一直滚到最早（每频道最多 160 轮 / 420 秒，
-          总预算 90 分钟），把历史补进缓存。抓完仍然是 merge，
-          只增不减。第一次用会很久，之后日常用默认增量即可。
-        """
-        if getattr(self, "_tm_crawling", False):
-            return {"ok": True, "already": True}
-        busy = self._teams_busy("crawl")
-        if busy:
-            return {"ok": False, "busy": True, "reason": busy}
-        self._tm_crawling = True
-        self._teams_op = "crawl"
-
+        if not self._teams_claim("crawl"):
+            return {"ok": False, "busy": True,
+                    "reason": self._teams_busy("crawl") or "正在读取 Teams"}
         try:
-            n = max(1, min(int(scroll or 10), 30))
-        except Exception:
-            n = 10
-
-        box: dict = {}
-
-        def progress(msg: str) -> None:
-            #  供 tm_crawl_status 读取
-            self._tm_progress = ("深度归档：" + msg) if deep else msg
-
-        def work() -> None:
+            self._tm_global_archive = bool(deep) and not channel_key and not catalog_only
+            self._tm_priority = None
             try:
-                from app import teams_crawl
-                r = teams_crawl.crawl_all(scroll_rounds=n, progress=progress,
-                                          deep=bool(deep))
-                teams_crawl.save({
-                    "ok": True,
-                    "partial": r.get("partial", False),
-                    "teams": r.get("teams") or [],
-                    "at": r.get("at") or "",
-                })
-                box.update(r)
-            except Exception as e:
-                log.warning("Teams 全量抓取失败：%s", e)
-                box.update({"ok": False, "reason": str(e)})
-            finally:
-                self._tm_crawling = False
-                self._tm_progress = ""
-                self._teams_op = None
+                n = max(1, min(int(scroll or 10), 30))
+            except (ValueError, TypeError):
+                n = 10
 
-        self._tm_progress = "正在整理团队与频道…"
-        t = threading.Thread(target=work, daemon=True)
-        t.start()
-        t.join(timeout=1500)
-        return box or {"ok": False, "reason": "抓取超时"}
+            def progress(message: str) -> None:
+                self._tm_progress = message
+
+            def phase(name: str, deadline: float | None) -> None:
+                self._tm_phase_state = (name, deadline)
+
+            def publish_catalog(catalog: dict) -> bool:
+                if not teams_crawl.save(catalog):
+                    return False
+                self._tm_catalog_revision = getattr(self, "_tm_catalog_revision", 0) + 1
+                return True
+
+            def publish_channel(team: dict, channel: dict) -> bool:
+                if not teams_crawl.save_channel_checkpoint(team, channel):
+                    return False
+                self._tm_archive_revision = getattr(self, "_tm_archive_revision", 0) + 1
+                return True
+
+            progress("正在连接 Teams…")
+            if channel_key:
+                result = teams_crawl.refresh_channel(team_key, channel_key, n, progress,
+                                                      phase=phase, deep=bool(deep),
+                                                      publish_channel=publish_channel)
+                if result.get("ok"):
+                    self._tm_archive_revision = getattr(self, "_tm_archive_revision", 0) + 1
+                return result
+            result = teams_crawl.crawl_all(scroll_rounds=n, progress=progress,
+                                          deep=bool(deep), reset_cancel=False,
+                                          catalog_only=bool(catalog_only), phase=phase,
+                                          publish_catalog=publish_catalog,
+                                          publish_channel=publish_channel,
+                                          priority=lambda: self._tm_priority)
+            if result.get("ok") and result.get("teams"):
+                phase("save", None)
+                progress("正在保存 Teams 归档…")
+                saved = publish_catalog(result) if catalog_only else teams_crawl.save(result)
+                if not saved:
+                    return {"ok": False, "reason": "未能保存 Teams 缓存"}
+            return {k: v for k, v in result.items() if k != "teams"}
+        except Exception as e:
+            log.warning("Teams 读取失败：%s", e)
+            return {"ok": False, "reason": str(e)}
+        finally:
+            self._tm_progress = ""
+            self._tm_phase_state = ("", None)
+            self._tm_global_archive = False
+            self._tm_priority = None
+            self._teams_release()
+
+    def tm_prioritize(self, team_key: str, channel_key: str):
+        """把当前打开的频道提到后台全量队列前面。"""
+        with self._TEAMS_OP_LOCK:
+            if not getattr(self, "_tm_global_archive", False) or not (team_key and channel_key):
+                return {"ok": False}
+            self._tm_priority = (team_key, channel_key)
+            return {"ok": True}
 
     def tm_crawl_cancel(self):
         """停止正在进行的 Teams 抓取。
@@ -698,26 +770,27 @@ class Api:
         这里只是置一个标志，抓取线程在下一个检查点（秒级）就会收工，
         已经抓到的消息**照常保存**（crawl 的 merge 只增不减）。
         """
-        try:
-            from app import teams_crawl
-        except Exception:
-            try:
-                import app.teams_crawl as teams_crawl
-            except Exception as e:
-                return {"ok": False, "error": str(e)}
-        try:
+        from app import teams_crawl
+
+        with self._TEAMS_OP_LOCK:
+            if getattr(self, "_teams_op", None) != "crawl":
+                return {"ok": False, "error": "当前没有正在读取的频道"}
             teams_crawl.request_cancel()
             log.info("收到停止请求：正在让 Teams 抓取收工")
             return {"ok": True, "message": "已请求停止，正在收尾…"}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
 
     def tm_crawl_status(self):
         """全量抓取是否在跑 + 当前进度文字。"""
+        phase, deadline = getattr(self, "_tm_phase_state", ("", None))
+        remaining = max(0, int(deadline - time.monotonic() + .999)) if deadline is not None else None
         return {
             "ok": True,
-            "running": bool(getattr(self, "_tm_crawling", False)),
+            "running": getattr(self, "_teams_op", None) == "crawl",
             "message": getattr(self, "_tm_progress", "") or "",
+            "phase": phase,
+            "remainingSeconds": remaining,
+            "catalogRevision": getattr(self, "_tm_catalog_revision", 0),
+            "archiveRevision": getattr(self, "_tm_archive_revision", 0),
         }
 
     def tm_channels(self):
@@ -742,13 +815,44 @@ class Api:
     def ec_open_dir(self):
         """打开 EC 附件所在目录。"""
         try:
-            from app import teams, config
+            from app import download, config
             config.ensure_dirs()
-            teams.EC_DIR.mkdir(parents=True, exist_ok=True)
-            os.startfile(str(teams.EC_DIR))       # noqa: S606
+            folder = download.ec_download_root()
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))       # noqa: S606
             return {"ok": True}
         except Exception as e:
             return {"ok": False, "error": str(e)}
+
+    def ec_pdf_status(self, team_key: str, channel_key: str):
+        from app import ec_index
+
+        return ec_index.status(team_key, channel_key)
+
+    def ec_pdf_search(self, team_key: str, channel_key: str, query: str = ""):
+        from app import ec_index
+
+        return ec_index.search(team_key, channel_key, query)
+
+    def ec_pdf_index(self, team_key: str, channel_key: str):
+        from app import ec_index
+
+        with self._TEAMS_OP_LOCK:
+            if getattr(self, "_teams_op", None) in {"open", "ec"}:
+                return {"ok": False, "error": "组件浏览器正在切换，请稍后再更新 PDF 索引"}
+            if getattr(self, "_ec_pdf_index_active", False):
+                return {"ok": True, "running": True}
+            self._ec_pdf_index_active = True
+        try:
+            return ec_index.run(team_key, channel_key)
+        finally:
+            with self._TEAMS_OP_LOCK:
+                self._ec_pdf_index_active = False
+
+    def ec_pdf_cancel(self, team_key: str, channel_key: str):
+        from app import ec_index
+
+        return ec_index.cancel(team_key, channel_key)
 
     def teams_download_ec(self):
         """下载 EC 频道里的名单 PDF，抽出文字，然后扫一遍关注的名字。
@@ -772,11 +876,10 @@ class Api:
         if getattr(self, "_ec_downloading", False):
             return {"ok": True, "already": True,
                     "note": "上一次下载还在进行中"}
-        busy = self._teams_busy("ec")
-        if busy:
+        if not self._teams_claim("ec"):
+            busy = self._teams_busy("ec") or "Teams 操作仍在进行"
             return {"ok": False, "busy": True, "reason": busy, "note": busy}
         self._ec_downloading = True
-        self._teams_op = "ec"
 
         box: dict = {}
 
@@ -804,7 +907,7 @@ class Api:
             finally:
                 self._ec_downloading = False
                 self._ec_progress = ""
-                self._teams_op = None
+                self._teams_release()
 
         self._ec_progress = "准备下载 EC 名单…"
         t = threading.Thread(target=work, daemon=True)
@@ -958,7 +1061,6 @@ class Api:
     # ── 浏览器选择（0.5.2）──────────────────────────────
     #  ★ 原来只能手改 data/browser.json，普通用户根本不知道有这个文件。
     #    现在设置界面里就能选：自动 / Edge / Chrome / Brave / Chromium，
-    #    以及「复用日常浏览器的登录态」。
     def browser_get(self):
         try:
             #  widget.py 是顶层脚本（不是包），必须从 app 包导入
@@ -973,36 +1075,15 @@ class Api:
         except Exception:
             pass
         cur = str(getattr(config, "BROWSER", "auto") or "auto")
-        reuse = bool(getattr(config, "BROWSER_REUSE_PROFILE", False))
         try:
             active = b.find()
         except Exception:
             active = None
-        #  ★ 复用登录能不能真生效，取决于那个浏览器有没有在运行 ★
-        #    在运行 → 它的 user-data-dir 被占用，我们只能退回独立 profile。
-        #    这件事以前只写在日志里，用户在界面上完全看不到，
-        #    只会觉得「我开了复用，怎么还要重新登录」。
-        reuse_note = ""
-        if reuse and active is not None:
-            try:
-                from app import cdp as _cdp
-                real = _cdp._user_data_dir_of(active)
-                if real and _cdp._profile_in_use(real):
-                    reuse_note = (f"{b.display_name(active)} 正在运行，"
-                                  "本次会退回独立 profile 并需要单独登录一次；"
-                                  "想直接复用登录，请先完全退出它")
-                elif real:
-                    reuse_note = f"会直接使用 {b.display_name(active)} 的登录态"
-                else:
-                    reuse_note = "没找到日常浏览器的数据目录，会退回独立 profile"
-            except Exception:
-                pass
-
         return {
             "ok": True,
             "browser": cur,
-            "reuse": reuse,
-            "reuse_note": reuse_note,
+            "reuse": False,
+            "reuse_note": "",
             "installed": inst,
             "active": b.display_name(active) if active else "",
             "active_path": str(active) if active else "",
@@ -1010,21 +1091,18 @@ class Api:
         }
 
     def browser_set(self, browser="auto", reuse=False):
-        """写 data/browser.json 并立即生效（下一轮抓取就换浏览器）。"""
-        import json
+        """写 data/browser.json。旧桥接调用仍可传 reuse，浏览器始终使用组件配置。"""
+        from app.store import write_json_atomic
+
         try:
             key = str(browser or "auto").strip() or "auto"
-            val = bool(reuse)
             p = config.DATA_DIR / "browser.json"
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps({"browser": key, "reuse_profile": val},
-                                    ensure_ascii=False, indent=1),
-                         encoding="utf-8")
+            if not write_json_atomic(p, {"browser": key, "reuse_profile": False}):
+                return {"ok": False, "error": "未能保存浏览器设置"}
             #  运行时立刻生效，不用重启
             config.BROWSER = key
-            config.BROWSER_REUSE_PROFILE = val
-            log.info("浏览器设置已保存：%s / 复用登录=%s", key, val)
-            return {"ok": True, "browser": key, "reuse": val}
+            log.info("浏览器设置已保存：%s", key)
+            return {"ok": True, "browser": key, "reuse": False}
         except Exception as e:
             log.warning("保存浏览器设置失败：%s", e)
             return {"ok": False, "error": str(e)}
@@ -1618,7 +1696,10 @@ class Api:
                 from app import autologin, pipeline
 
                 log.info("用户点击「重新登录」，开始自动恢复登录态")
-                res = autologin.ensure_all(reason="user_click")
+                #  ★ 手动点击不受 5 分钟退避限制 ★
+                res = autologin.ensure_all(reason="user_click", force=True) \
+                    if _accepts_force(autologin.ensure_all) \
+                    else autologin.ensure_all(reason="user_click")
 
                 # 恢复成功 → 立即抓一次，让界面刷新
                 if (res.get("mb") or {}).get("ok"):
@@ -1633,6 +1714,17 @@ class Api:
 
         threading.Thread(target=work, daemon=True).start()
         return {"ok": True, "started": True}
+
+    def schedule_relogin(self):
+        """立即重试课表，给界面返回本次读取结果和可用的课表。"""
+        try:
+            schedule = pipeline.retry_schedule_sync()
+            ok = bool(schedule.get("ready") and not schedule.get("stale"))
+            return {"ok": ok, "schedule": schedule, "message": "课表已更新" if ok else
+                    schedule.get("error") or "课表暂时无法更新"}
+        except Exception as e:
+            log.warning("手动重试课表失败（%s）", type(e).__name__)
+            return {"ok": False, "message": "课表刷新未完成，请重试"}
 
     def login_status(self):
         """给界面用：两个登录态健康度，以及是否有失败在退避中。"""
@@ -1730,7 +1822,7 @@ class Api:
         try:
             from app import files
 
-            # 保存到桌面/ManageBac 资料/<课程名>/<文件夹路径>/
+            # 沿用资料页的课程和目录层级。
             cls_name = (item.get("className") or "").strip()
             sub = (item.get("subDir") or "").strip()
             root = files.save_root(cls_name)
@@ -1871,32 +1963,30 @@ class Api:
             log.warning("列出 Files 失败：%s", e)
             return {"ok": False, "error": str(e), "items": []}
 
-    def download_file(self, url: str, filename: str = "", subdir: str = ""):
-        """下载单个文件（Files 里的某一项）。"""
-        threading.Thread(target=self._dl_one, args=(url, filename, subdir), daemon=True
+    def download_file(self, url: str, filename: str = "", subdir: str = "", tid: str = ""):
+        """下载任务详情中的单个附件。"""
+        threading.Thread(target=self._dl_one, args=(url, filename, subdir, tid), daemon=True
         ).start()
         return {"ok": True, "started": True}
 
-    def _dl_one(self, url: str, filename: str, subdir: str) -> None:
+    def _dl_one(self, url: str, filename: str, title: str, tid: str = "") -> None:
         try:
             from app import download as dl
 
-            root = dl.download_root()
-            if subdir:
-                root = root / dl.safe_name(subdir)
+            root = dl.assignment_root(tid, title)
             root.mkdir(parents=True, exist_ok=True)
             name = dl.safe_name(filename or dl.guess_name(url))
             dest = root / name
-            cookies = dl.browser_cookies()
+            cookies = dl.browser_cookies() if dl.is_school_url(url) else None
             res = dl.download_one(url, dest, cookies)
             if res.get("ok"):
                 self._notify({"ok": True, "count": 1, "total": 1,
                               "folder": str(root)}, name)
             else:
-                self._alert(f"下载失败：{res.get('error')}")
-        except Exception as e:
+                self._notify({"ok": False, "error": res.get("error")}, name)
+        except Exception:
             log.exception("下载失败")
-            self._alert(f"下载失败：{e}")
+            self._notify({"ok": False, "error": "下载未完成，请检查下载目录或稍后重试"}, filename)
 
     def open_folder(self, path: str):
         try:
@@ -2073,7 +2163,7 @@ class Api:
             safe = safelink.sanitize(url)
         except Exception as e:
             log.warning("链接校验异常：%s", e)
-            safe = url
+            return {"ok": False, "how": "error", "error": "无法校验链接，请重新获取原网页地址"}
 
         if not safe:
             log.warning("已阻止打开不安全链接：%s", url[:160])
@@ -2094,14 +2184,13 @@ class Api:
             log.warning("自带 profile 打开异常，退回系统浏览器：%s", e)
 
         try:
-            webbrowser.open(safe, new=2)
+            if not webbrowser.open(safe, new=2):
+                return {"ok": False, "how": "error", "error": "系统默认浏览器未接受打开请求"}
             log.info("打开（系统浏览器）：%s", safe[:140])
             return {
                 "ok": True, "how": "system", "fallback": True,
                 "no_edge": no_edge,
-                "note": ("没找到 Microsoft Edge，已在系统默认浏览器打开，需要重新登录"
-                         if no_edge else
-                         "已在系统默认浏览器打开，需要重新登录"),
+                "note": "已交给系统默认浏览器打开，可能需要重新登录",
             }
         except Exception as e:
             log.warning("打开失败：%s", e)
@@ -2148,46 +2237,49 @@ class Api:
         return out
 
     def teams_download(self, url: str, name: str = ""):
-        """下载一个 Teams 附件到「桌面/ManageBac 资料/Teams 附件」。
+        """使用 Teams 浏览器会话下载所选附件。"""
+        from app import teams_files
 
-        ★ 为什么不复用 ManageBac 的下载接口：
-          那几条是按 class_id / task_id 走的，只认站点内部的条目；
-          Teams 附件是 SharePoint 直链，只需要「浏览器里那份登录态」。
-
-          所以这里用 download.download_one：先带着会话 Cookie 直连，
-          失败了再退回浏览器内 fetch（两种都试过，SharePoint 常常只认后者）。
-
-        ★ 同一个文件重复点不会重复下：download_one 内部有 in-flight 去重。
-        """
+        with self._TEAMS_OP_LOCK:
+            if getattr(self, "_teams_attachment", False) or getattr(self, "_teams_op", None) == "open":
+                return {"ok": False, "error": "Teams 浏览器或附件下载正在准备，请稍后重试"}
+            self._teams_attachment = True
         try:
-            from app import download as dl
+            return teams_files.download_attachment(url, name)
+        finally:
+            with self._TEAMS_OP_LOCK:
+                self._teams_attachment = False
 
-            if not url:
-                return {"ok": False, "error": "没有可下载的链接"}
-            if not (url.startswith("https://") or url.startswith("http://")):
-                return {"ok": False, "error": "只支持 http/https 链接"}
+    def teams_open_attachment_folder(self):
+        """打开组件使用的 Teams 附件目录。"""
+        from app import download
 
-            root = dl.download_root() / "Teams 附件"
-            root.mkdir(parents=True, exist_ok=True)
-            fname = dl.safe_name(name or dl.guess_name(url, name or ""), "附件")
-            dest = root / fname
+        try:
+            folder = download.download_root() / "Teams 附件"
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))   # noqa: S606
+            return {"ok": True}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
 
-            cookies = {}
-            try:
-                cookies = dl.browser_cookies() or {}
-            except Exception as e:
-                log.debug("取 Cookie 失败，改为匿名下载：%s", e)
+    def teams_open_attachment_site(self, url: str):
+        """在下载使用的浏览器配置里打开已校验的 SharePoint 站点。"""
+        from app import opener, teams_files
 
-            r = dl.download_one(url, dest, cookies)
-            if r.get("ok"):
-                log.info("Teams 附件已下载：%s", fname)
-                return {"ok": True, "name": fname,
-                        "path": str(r.get("path") or dest),
-                        "size": r.get("size", 0)}
-            return {"ok": False, "error": r.get("error") or "下载失败"}
-        except Exception as e:
-            log.warning("下载 Teams 附件失败：%s", e)
-            return {"ok": False, "error": str(e)}
+        site = teams_files.sharepoint_login_site(url)
+        if not site or site != url:
+            return {"ok": False, "error": "附件站点地址无效"}
+        if not self._teams_claim("open"):
+            return {"ok": False, "error": self._teams_busy("open") or "Teams 浏览器正在使用，请稍后重试"}
+        try:
+            result = opener.open_in_own_profile(site, reuse=True)
+            if result.get("ok"):
+                return {"ok": True}
+        except Exception as exc:
+            log.warning("打开 SharePoint 附件站点失败（%s）", type(exc).__name__)
+        finally:
+            self._teams_release()
+        return {"ok": False, "error": "未能在组件浏览器中打开附件站点"}
 
 
 WEBVIEW2_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
@@ -2324,52 +2416,10 @@ def _log_env_info() -> None:
 
 
 def _webview2_installed() -> bool:
-    """检测 WebView2 Runtime 是否已安装。
+    """启动检查与界面依赖诊断共用同一 WebView2 探测。"""
+    from app.edge import find_webview2
 
-    两种方式都试：
-      ① 查注册表（官方推荐，最可靠）
-      ② 查安装目录（注册表被清理过时的兜底）
-    """
-    # ① 注册表
-    try:
-        import winreg
-        keys = [
-            r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-            r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-            # 每用户安装（非管理员权限装的那种）
-            r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-        ]
-        for k in keys:
-            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-                try:
-                    with winreg.OpenKey(hive, k) as h:
-                        v, _ = winreg.QueryValueEx(h, "pv")
-                        if v and v != "0.0.0.0":
-                            return True
-                except OSError:
-                    continue
-    except Exception:
-        pass
-
-    # ② 安装目录
-    import os
-    for base in (
-        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
-        os.environ.get("ProgramFiles", r"C:\Program Files"),
-        os.environ.get("LOCALAPPDATA", ""),
-    ):
-        if not base:
-            continue
-        p = Path(base) / "Microsoft" / "EdgeWebView" / "Application"
-        try:
-            if p.is_dir() and any(
-                d.name[0].isdigit() for d in p.iterdir() if d.is_dir()
-            ):
-                return True
-        except Exception:
-            continue
-
-    return False
+    return find_webview2() is not None
 
 
 def _show_missing_webview2() -> None:
@@ -3047,22 +3097,22 @@ def _reclaim_from_windowless_holder(grace: float = 8.0,
     elif not _same_program(theirs, mine):
         log.warning("持锁 pid=%s 指向另一个程序（%s），本次不接管", pid, theirs)
         return False
-
-    log.warning(
-        "持锁进程（pid=%s）已运行 %.0f 秒但没有任何可见窗口，"
-        "判定为空转，结束它并接管（否则之后每次启动都只会静默退出）",
-        pid, age)
-    try:
-        import subprocess
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except Exception as e:
-        log.warning("结束空转进程失败：%s", e)
+    else:
+        log.warning(
+            "持锁进程（pid=%s）已运行 %.0f 秒但没有任何可见窗口，"
+            "判定为空转，结束它并接管（否则之后每次启动都只会静默退出）",
+            pid, age)
+        try:
+            import subprocess
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as e:
+            log.warning("结束空转进程失败：%s", e)
 
     for _ in range(25):
         time.sleep(0.2)
@@ -3217,6 +3267,7 @@ def _purge_webview_cache_on_upgrade(storage: Path) -> int:
 
 
 def main() -> int:
+    global _PREV_CRASH
     #  ══════════ 静默预热模式（开机自启走这里）══════════
     #   exe 被开机启动项调用时带 --warmup：
     #     不开窗口、不弹任何东西，后台登录 + 抓一次就退出。
@@ -3285,14 +3336,13 @@ def main() -> int:
     if not _claim_single_instance():
         if _focus_running_instance():
             log.info("已有实例在运行，已把它的窗口叫到前面，本次退出")
-            #  这不是崩溃，只是转发 —— 别把「未正常结束」标记留下
-            _crash.mark_clean()
             return 0
         if not _reclaim_from_windowless_holder():
             log.info("已有实例在运行（未取得窗口），本次退出")
-            _crash.mark_clean()
             return 0
         log.info("已接管启动（旧实例无窗口）")
+
+    _PREV_CRASH = _crash.begin_run()
 
     # ★ 启动前先确认 WebView2 在。不在就给提示 + 打开下载页，
     #   而不是让它抛一个用户看不懂的异常然后静默退出。
@@ -3319,11 +3369,13 @@ def main() -> int:
         #    MessageBox 是模态的：万一没人点（比如开机自启、
         #    或者用户根本没在看屏幕），主线程会一直卡在对话框上，
         #    整个界面起不来 —— 那才是最糟的结果。
+        #  ★ 不再弹原生 MessageBox ★
+        #    MessageBox 按系统字号固定大小，中文长句挤成一团、不能复制，
+        #    关掉线索就没了。现在由页面内的横条提示（前端读 crash_status），
+        #    这里只记一行日志。
         try:
-            import threading as _thr
-            _thr.Thread(target=_notify_previous_crash,
-                        args=(_PREV_CRASH,), daemon=True,
-                        name="crash-notify").start()
+            log.warning("上次未正常结束（已在界面顶部提示，报告目录：%s）",
+                        _crash.crash_dir())
         except Exception:
             pass
 
@@ -3388,9 +3440,53 @@ def main() -> int:
              sizes.get("x"), sizes.get("y"),
              cfg_frameless, want_glass, bool(wcfg.get("on_top")))
 
+    # ══════════════════════════════════════════════════════════════
+    #  ★★ 本地服务必须建在「建窗之前」（0.7.0）★★
+    #
+    #  以前 url 直接给本地文件路径，端口由 pywebview 在 start() 之后
+    #  后台线程里 bind(42001)。WebView2 一拿到 url 就立刻导航，
+    #  于是启动瞬间会撞上 ERR_CONNECTION_REFUSED ——
+    #  用户看到窗口里闪一下「127.0.0.1 拒绝连接」再变正常。
+    #
+    #  现在自己先把端口占住（并自检能连上），再建窗导航，
+    #  这个错误页就不可能出现。
+    # ══════════════════════════════════════════════════════════════
+    web_base = ""
+    try:
+        from app import localserve
+        web_base, _srv = localserve.start(config.WEB_DIR, teams_api=api,
+                                         teams_token=api.tm_read_token()["token"])
+        log.info("本地服务: %s", web_base)
+    except Exception as e:
+        log.warning("本地服务启动失败（改用文件直开）：%s", e)
+
+    page_url = (f"{web_base}/index.html" if web_base
+                else str(config.WEB_DIR / "index.html"))
+
+    #  服务没起来时**不要**直接把文件路径交给 WebView2 ——
+    #  那样会先渲染一个连不上的 http 地址。先给一张自绘等待页。
+    _LOADING_HTML = """<!doctype html><html><head><meta charset="utf-8">
+<style>
+ html,body{height:100%;margin:0}
+ body{display:flex;align-items:center;justify-content:center;
+      background:#f5f1e8;color:#6b6357;
+      font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+ .b{text-align:center}
+ .dot{width:46px;height:46px;margin:0 auto 14px;border-radius:12px;
+      background:linear-gradient(135deg,#7a6cf0,#4b3fd6);
+      animation:p 1.1s ease-in-out infinite}
+ @keyframes p{0%,100%{transform:scale(1);opacity:.85}
+              50%{transform:scale(1.08);opacity:1}}
+ .t{font-size:14px}
+</style></head><body><div class="b">
+<div class="dot"></div><div class="t">正在准备界面…</div>
+</div></body></html>"""
+
+    _win_kwargs = dict(url=page_url) if web_base else dict(html=_LOADING_HTML)
+
     window = webview.create_window(
         TITLE,
-        url=str(config.WEB_DIR / "index.html"),
+        **_win_kwargs,
         js_api=api,
         width=sizes["w"], height=sizes["h"],
         #  ★ pywebview 只认 min_size，**没有 max_size** 这个参数
@@ -3421,6 +3517,31 @@ def main() -> int:
     def after_start() -> None:
         #  窗体效果要在窗口显示之后配 —— 那时句柄才稳定。
         _apply_window_effects(window, wcfg)
+
+        #  ★ 兜底：本地服务没起来时，窗口里先显示我们自己的等待页，
+        #    再在后台重试启动服务；成功后 load_url 跳过去。
+        #    这样即使服务真的起不来，用户看到的也是"正在准备"，
+        #    而不是浏览器的「127.0.0.1 拒绝连接」。
+        if not web_base:
+            def _retry_serve() -> None:
+                from app import localserve as _ls
+                for _ in range(20):
+                    time.sleep(0.5)
+                    try:
+                        base, _s = _ls.start(config.WEB_DIR)
+                    except Exception:
+                        continue
+                    try:
+                        window.load_url(base + "/index.html")
+                        log.info("本地服务补救成功，已跳到 %s", base)
+                        return
+                    except Exception as e:
+                        log.warning("load_url 失败：%s", e)
+                        return
+                log.error("本地服务始终没起来，界面停留在等待页")
+
+            threading.Thread(target=_retry_serve, name="localserve-retry",
+                             daemon=True).start()
 
         #  ══════════ 双击打开默认最大化（0.5.1，用户要求）══════════
         #  完整形态：打开就铺满屏幕，不用再点一下最大化。

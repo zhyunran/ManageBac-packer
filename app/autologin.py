@@ -159,12 +159,10 @@ def _backoff_ok(key: str) -> tuple[bool, int]:
 
     fails = int(st.get(f"{key}_fails") or 0)
 
-    if fails == 0:
-        gap = config.AUTO_LOGIN_MIN_GAP          # 10 分钟
-    else:
-        # 10 分钟 → 20 → 40 → 80 → 160 → 320 → 封顶 60 分钟
-        gap = min(config.AUTO_LOGIN_MIN_GAP * (2 ** min(fails, 6)),
-                  max_gap)
+    #  ★ 固定间隔，不再指数增长 ★
+    #    指数退避的本意是防风控，但代价是「token 到期 + 网络抖一下」之后
+    #    要干等半小时，用户只会觉得程序坏了。现在固定 5 分钟重试一次。
+    gap = config.AUTO_LOGIN_MIN_GAP
 
     waited = time.time() - last
     if waited >= gap:
@@ -379,7 +377,7 @@ def schedule_token_ok() -> bool:
 
         # 用最小请求验证 token 是否还有效
         # （极小区间，几乎不产生负载）
-        status, text = schedule.api_get(f"/chalk/calendar/personals/{sess['reflection_id']}/events",
+        status, _ = schedule.api_get(f"/chalk/calendar/personals/{sess['reflection_id']}/events",
             sess["access_token"],
             {"start_time": "2000-01-01 00:00:00",
              "end_time": "2000-01-02 00:00:00"},
@@ -391,10 +389,7 @@ def schedule_token_ok() -> bool:
             log.info("课表 token 已失效（HTTP %s）", status)
             return False
         if status == 0:
-            # 请求根本没发出去（网络问题 / 被本地的冷却挡了）
-            # → 保守认为 token 还有效，别贸然重登
-            log.info("课表请求未能发出（%s），保守认为 token 仍有效",
-                     (text or "")[:80])
+            log.info("课表请求未收到响应，保留现有登录状态")
             return True
         # 其他状态码也保守处理
         log.info("课表接口返回 %s，保守认为 token 仍有效", status)
@@ -414,45 +409,54 @@ def _schedule_credentials() -> dict:
 
 
 def renew_schedule(headless: bool = True,
-                   allow_popup: bool | None = None) -> tuple[bool, str]:
-    """重新获取课表 token。
+                   allow_popup: bool | None = None,
+                   force: bool = False) -> tuple[bool, str]:
+    """重新获取课表 token，保留原有的二元返回值。"""
+    ok, message, _ = renew_schedule_status(allow_popup=allow_popup, force=force)
+    return ok, message
 
-    Args:
-        headless: 先用无头浏览器试（不给用户任何打扰）
-        allow_popup: 无头失败时是否弹可见窗口
-                     None → 用 config.AUTO_LOGIN_ALLOW_POPUP
 
-    Returns:
-        (成功?, 说明文字)
-    """
+def renew_schedule_status(allow_popup: bool | None = None,
+                          force: bool = False) -> tuple[bool, str, str]:
+    """通过 HTTP 或浏览器恢复课表登录，返回可用于界面的失败分类。"""
     key = "sch"
-    if key in _running:
-        #  ★ 这里**不能**返回 True。
-        #    返回 True 会让调用方以为「已经续期成功」，于是重抓一次、仍然 401，
-        #    而界面显示的是成功 —— 用户看到的就是「点了没反应」。
-        return False, "登录流程正在进行中，请稍候（不要重复点）"
-    ok_gap, wait = _backoff_ok(key)
-    if not ok_gap:
-        m = wait // 60 + 1
-        return False, f"为避免触发风控，{m} 分钟后再试"
-
-    cred = _schedule_credentials()
-    login = (cred.get("login") or "").strip()
-    pwd = (cred.get("password") or "").strip()
-    if not login or not pwd:
-        return False, "还没有填课表账号"
+    with _lock:
+        if key in _running:
+            return False, "正在恢复课表登录，请稍候", "auth"
+        if not force:
+            ok_gap, wait = _backoff_ok(key)
+            if not ok_gap:
+                return False, f"课表登录将于约 {wait // 60 + 1} 分钟后再试", "auth"
+        _running.add(key)
 
     if allow_popup is None:
         allow_popup = config.AUTO_LOGIN_ALLOW_POPUP
 
-    _running.add(key)
     try:
+        from . import schedule
+
+        ok, message, kind = schedule.ensure_token_status()
+        if ok:
+            log.info("已通过 HTTP 恢复课表登录")
+            _record_result(key, True)
+            return True, message, ""
+        if kind != "auth":
+            if kind in ("network", "service"):
+                _record_result(key, False, message)
+            return False, message, kind
+
+        cred = _schedule_credentials()
+        login = (cred.get("login") or "").strip()
+        pwd = (cred.get("password") or "").strip()
+        if not login or not pwd:
+            return False, "还没有填写课表账号", "config"
+
         # ── 第一步：无头尝试（完全静默）──
         ok, msg = _schedule_login_browser(login, pwd, headless=True)
         if ok:
             _record_result(key, True, "headless")
             log.info("课表 token 自动续期成功（无头）")
-            return True, "已自动续期"
+            return True, "已自动续期", ""
 
         log.info("课表无头登录未成功（%s）", msg)
 
@@ -463,17 +467,19 @@ def renew_schedule(headless: bool = True,
             )
             if ok2:
                 _record_result(key, True, "popup")
-                return True, "已通过弹窗登录"
+                return True, "已通过弹窗登录", ""
             msg = msg2 or msg
 
         _record_result(key, False, msg)
-        return False, msg
+        return False, msg, "auth"
     except Exception as e:
-        _record_result(key, False, str(e))
-        log.warning("课表自动登录异常：%s", e)
-        return False, f"{type(e).__name__}: {e}"
+        message = "课表登录恢复未完成，请稍后重试"
+        _record_result(key, False, message)
+        log.warning("课表自动登录异常（%s）", type(e).__name__)
+        return False, message, "service"
     finally:
-        _running.discard(key)
+        with _lock:
+            _running.discard(key)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -529,12 +535,22 @@ def _schedule_login_browser(login: str, pwd: str, headless: bool,
     profile = sch.PROFILE
     proc = None
     try:
-        # 已有浏览器在跑就复用它
-        already = cdp.is_running(profile)
-        if not already:
-            proc = cdp.launch(profile, headless=headless,
-                              url="https://yly.seiue.com/")
-        port = cdp.wait_for_port(profile, timeout=60)
+        #  ★ 受监督启动 ★
+        #    以前的写法是「起了就等端口」，可是 Edge 异常退出会留下旧的
+        #    DevToolsActivePort 和单例锁，新进程要么秒退、要么把旧端口读出来，
+        #    结果就是「浏览器开着、页面空的、找不到输入框」。
+        #    launch_supervised 每次尝试前先 hard_reset，失败自动重来。
+        URL = "https://yly.seiue.com/"
+        if cdp.is_running(profile):
+            try:
+                port = cdp.wait_for_port(profile, timeout=15)
+            except Exception:
+                log.info("已有浏览器但端口读不到，重置后重新启动")
+                proc, port = cdp.launch_supervised(profile, headless=headless,
+                                                   url=URL)
+        else:
+            proc, port = cdp.launch_supervised(profile, headless=headless,
+                                               url=URL)
         conn = cdp.CDP(port)
 
         try:
@@ -580,6 +596,29 @@ def _schedule_login_browser(login: str, pwd: str, headless: bool,
                 except Exception:
                     pass
                 time.sleep(3.0)
+
+            #  ★ 等输入框出现 ★
+            #    React 首屏有时要几秒；token 被清掉后页面还要重排一次。
+            #    这里最多等 20 秒，中途重载一次，仍然没有就明确报原因。
+            got_inputs = False
+            for _i in range(10):
+                try:
+                    n = pg.eval("() => document.querySelectorAll('input').length")
+                except Exception:
+                    n = 0
+                if n:
+                    got_inputs = True
+                    break
+                if _i == 3:
+                    log.info("登录页 8 秒内没有输入框，重载一次")
+                    try:
+                        pg.call("Page.navigate", {"url": "https://yly.seiue.com/"})
+                    except Exception:
+                        pass
+                time.sleep(2.0)
+            if not got_inputs:
+                return False, ("登录页没有渲染出输入框"
+                               "（可能是网络慢或页面改版）")
 
             # ── ② 填表 ──
             js = _SCHEDULE_FILL_JS % (json.dumps(login), json.dumps(pwd)

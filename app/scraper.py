@@ -383,8 +383,13 @@ class Scraper:
         try:
             html = self.goto(course.url + "/core_tasks")
             core_soup = BeautifulSoup(html, "html.parser")
-            self._merge_tasks(merged, self._parse_tasks(core_soup, course), course)
+            core_tasks = self._parse_tasks(core_soup, course, from_task_list=True)
+            course.task_list_complete = bool(core_tasks and core_soup.select_one(
+                ".fusion-card-item a[href*='/core_tasks/'], .short-assignment a[href*='/core_tasks/']"
+            ))
+            self._merge_tasks(merged, core_tasks, course)
         except Exception as e:
+            course.task_list_complete = False
             self.report["notes"].append(f"{course.name} /core_tasks 失败：{e}")
 
         course.tasks = list(merged.values())
@@ -457,11 +462,14 @@ class Scraper:
                     old.due_text = t.due_text
             elif not old.due_text and t.due_text:
                 old.due_text = t.due_text
-            if not old.graded and t.graded:
+            if t.grade_unpublished or t.graded:
                 old.score = t.score
                 old.level = t.level
                 old.percent = t.percent
+                old.score_num = t.score_num
+                old.score_max = t.score_max
                 old.graded = t.graded
+                old.grade_unpublished = t.grade_unpublished
             if not old.category and t.category:
                 old.category = t.category
             if not old.kind and t.kind:
@@ -486,7 +494,7 @@ class Scraper:
 
     # ---------------------------- 任务 ----------------------------
 
-    def _parse_tasks(self, soup: BeautifulSoup, course: Course) -> list[Task]:
+    def _parse_tasks(self, soup: BeautifulSoup, course: Course, *, from_task_list: bool = False) -> list[Task]:
         """解析页面里的 core_tasks 链接为任务。
 
         注意：周历表格（table.f-tw-calendar）里的链接标题会混入时间前缀，
@@ -597,7 +605,12 @@ class Scraper:
                 if cell is None:
                     cell = self._find_sibling_cell(card)
                 if cell is not None:
-                    self._apply_grade(task, self._cell_text(cell))
+                    score = self._cell_text(cell)
+                    self._apply_grade(task, score)
+                    if from_task_list and not task.graded:
+                        task.grade_unpublished = any(label in score.casefold() for label in (
+                            "not assessed", "not graded", "ungraded", "待评分", "未评分",
+                        ))
 
             task.days_left = days_until(task.due_date)
             #  完成判定：已提交或老师已给分（用户明确要求）
@@ -657,7 +670,7 @@ class Scraper:
 
         # ---- 未评分：明确不标记 graded ----
         if any(k in low for k in ("not assessed", "not graded", "ungraded",
-                                  "not submitted", "n/a", "待评分")):
+                                  "not submitted", "n/a", "待评分", "未评分")):
             task.score = raw
             task.graded = False
             return

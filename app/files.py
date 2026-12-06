@@ -20,7 +20,7 @@
           </a>
         </div>
 
-【保存位置】桌面/ManageBac 资料/<课程名>/<文件夹路径>/<文件名>
+【保存位置】桌面/学校资料/资料/<课程名>/<文件夹路径>/<文件名>
 
 【实测结果（IDS 课程）】
     根目录 2 个文件夹 + 1 个文件
@@ -32,6 +32,8 @@ import logging
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from bs4 import BeautifulSoup
@@ -272,17 +274,9 @@ def safe_name(s: str) -> str:
 
 
 def save_root(class_name: str = "") -> Path:
-    """保存根目录：桌面/ManageBac 资料/<课程名>/"""
-    try:
-        desktop = Path.home() / "Desktop"
-        if not desktop.exists():
-            desktop = Path.home() / "桌面"
-    except Exception:
-        desktop = Path.home()
-    root = desktop / "ManageBac 资料"
-    if class_name:
-        root = root / safe_name(class_name)
-    return root
+    from .download import materials_root
+
+    return materials_root(class_name)
 
 
 def download_item(item: dict, cookies: dict[str, str] | None = None,
@@ -324,19 +318,19 @@ def download_item(item: dict, cookies: dict[str, str] | None = None,
             progress.end()
         return out
 
-    ck = cookies or httpclient.browser_cookies_dict()
-    header = "; ".join(f"{k}={v}" for k, v in ck.items())
-    req = urllib.request.Request(url, headers={
-        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                       "AppleWebKit/537.36 (KHTML, like Gecko) "
-                       "Chrome/153.0.0.0 Safari/537.36 Edg/153.0.0.0"),
-        "Cookie": header,
-        "Referer": referer or f"{config.BASE_URL}/student/home",
-        "Accept": "*/*",
-    })
     tmp = dest.with_name(dest.name + ".part")
     t0 = time.monotonic()
     try:
+        ck = cookies or httpclient.browser_cookies_dict()
+        header = "; ".join(f"{k}={v}" for k, v in ck.items())
+        req = urllib.request.Request(url, headers={
+            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                           "AppleWebKit/537.36 (KHTML, like Gecko) "
+                           "Chrome/153.0.0.0 Safari/537.36 Edg/153.0.0.0"),
+            "Cookie": header,
+            "Referer": referer or f"{config.BASE_URL}/student/home",
+            "Accept": "*/*",
+        })
         with urllib.request.urlopen(req, timeout=180) as r:
             try:
                 total = int(r.headers.get("Content-Length") or 0)

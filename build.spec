@@ -72,6 +72,7 @@ except Exception as e:
 datas = [
     #  界面文件（CSS + JS 全在里面）—— 漏了就是白窗口
     (str(ROOT / "web"), "web"),
+    (str(ROOT / "app" / "ec_ocr.ps1"), "app"),
     # 说明文档（用户想了解功能时能翻到）
     (str(ROOT / "README.md"), "."),
 ]
@@ -139,6 +140,8 @@ hiddenimports = [
     #     sp_download  —— SharePoint 取字节（导航预览页 + 页面内 fetch）
     #  ★ 少一个都会让「查 EC」在打包版里静默失效 —— 必须列全
     "app.ec_fetch",
+    "app.ec_index",
+    "app.ec_pdf_text",
     "app.sp_download",
     #   今日新增（今天新出的成绩 / 新布置的作业）
     "app.today_new",

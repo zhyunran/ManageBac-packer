@@ -9,7 +9,7 @@
 
   现在统一成「任何 Chromium 内核浏览器都能用」：
     Edge / Chrome / Brave / Chromium（可扩展），
-    并且优先挑**系统默认浏览器** —— 那通常就是用户已经登录好的那个。
+    并且优先选择**系统默认的 Chromium 浏览器**。
 
 【怎么指定】
     config.BROWSER（或环境变量 MBPK_BROWSER）：
@@ -18,9 +18,7 @@
         绝对路径       直接用它
 
 【注意】
-    程序仍然用**自己的 profile 目录**跑浏览器（data/browser-profile），
-    所以第一次仍要在那个 profile 里登录一次；
-    想复用日常浏览器的登录态，见 config.BROWSER_REUSE_PROFILE。
+    浏览器使用组件自己的配置目录（data/browser-profile）。首次使用时在该窗口登录。
 """
 from __future__ import annotations
 
@@ -155,6 +153,17 @@ def default_browser_key() -> str:
     except Exception:
         pass
     return ""
+
+
+def process_names() -> set[str]:
+    """识别已支持浏览器和用户明确指定的自定义可执行文件。"""
+    from . import config
+
+    names = {f"{command}.exe" for _, _, _, command in _BROWSERS}
+    configured = str(config.BROWSER or "").strip().strip('"')
+    if configured.lower().endswith(".exe"):
+        names.add(_expand(configured).name.lower())
+    return names
 
 
 def display_name(path: Path | None) -> str:

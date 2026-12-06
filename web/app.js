@@ -23,8 +23,8 @@ function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&l
 /* ══════════ 实时时间计算 ══════════
    关键：days_left 不能沿用抓取时算好的值（会随时间变旧）。
    这里每次渲染都用「今天」重新计算，保证界面永远显示正确的剩余天数。 */
-function todayISO(){
-  const d = new Date();
+function todayISO(now = Date.now()){
+  const d = new Date(now);
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
 function realDaysLeft(isoDate){
@@ -124,6 +124,108 @@ function opHide(){
 }
 
 /*  结果弹窗。kind: 'error'（打不开） / 'info'（打开了但有话说） */
+/* ══════════════════════════════════════════════════════════════
+   帮助与反馈（0.6.0）
+
+   为什么要有：出问题时用户不知道该去哪说，邮箱和 issue 地址
+   现在散在 README 里（而且已经脱敏）。这里一次性给全：
+   issue、邮箱、更新日志，以及「生成诊断报告」。
+   ══════════════════════════════════════════════════════════════ */
+const HELP_ISSUE = 'https://github.com/zhyunran/ManageBac-packer/issues';
+const HELP_RELEASE = 'https://github.com/zhyunran/ManageBac-packer/releases';
+
+function openHelp(){
+  const d = $('#helpdlg');
+  if(!d) return;
+  /*  ★ 打开时再兜一次绑定 ★
+      脚本可能在 DOM 还没解析完时就执行了，那时 #hpOk 还不存在，
+      尾部的 bindHelp() 什么也没绑上 —— 表现就是弹窗关不掉。
+      这里幂等地补一次，保证每次打开都有关闭出口。 */
+  try{
+    const okNow = $('#hpOk');
+    if(okNow && !okNow.dataset.b){
+      okNow.dataset.b = '1';
+      okNow.addEventListener('click', closeHelp);
+    }
+    if(!d.dataset.b){
+      d.dataset.b = '1';
+      d.addEventListener('click', e=>{ if(e.target && e.target.id === 'helpdlg') closeHelp(); });
+    }
+  }catch(e){}
+  const a1 = $('#hpIssue'), a3 = $('#hpRel');
+  if(a1) a1.href = HELP_ISSUE;
+  if(a3) a3.href = HELP_RELEASE;
+  d.classList.add('open');
+  setTimeout(()=>{ $('#hpOk')?.focus(); }, 60);
+}
+function closeHelp(){ $('#helpdlg')?.classList.remove('open'); }
+
+function bindHelp(){
+  const b = $('#btnHelp');
+  if(b && !b.dataset.b){ b.dataset.b='1'; b.addEventListener('click', openHelp); }
+  const x = $('#hpClose'), ok = $('#hpOk');
+  if(x && !x.dataset.b){ x.dataset.b='1'; x.addEventListener('click', closeHelp); }
+  if(ok && !ok.dataset.b){ ok.dataset.b='1'; ok.addEventListener('click', closeHelp); }
+  const dlg = $('#helpdlg');
+  if(dlg && !dlg.dataset.b){
+    dlg.dataset.b='1';
+    dlg.addEventListener('click', e=>{ if(e.target && e.target.id === 'helpdlg') closeHelp(); });
+  }
+  const mk = $('#hpCrash');
+  if(mk && !mk.dataset.b){
+    mk.dataset.b='1';
+    mk.addEventListener('click', ()=>{
+      mk.disabled = true;
+      apiCrashMake().then(r=>{
+        mk.disabled = false;
+        if(r && r.ok){ toast('已生成：' + r.name); apiCrashOpen(); }
+        else toast('生成失败：' + ((r && r.error) || '未知原因'), 'err');
+      }).catch(()=>{ mk.disabled=false; toast('生成失败','err'); });
+    });
+  }
+  /*  链接走系统浏览器：在 WebView 里直接跳会离开应用  */
+  [['#hpIssue', HELP_ISSUE], ['#hpRel', HELP_RELEASE]].forEach(([sel, url])=>{
+    const el = $(sel);
+    if(el && !el.dataset.b){
+      el.dataset.b = '1';
+      el.addEventListener('click', e=>{
+        e.preventDefault();
+        openURL(url);
+      });
+    }
+  });
+}
+
+/* ══════════════════════════════════════════════════════════════
+   上次异常结束：页面内的提示条
+
+   ★ 为什么不再用原生 MessageBox ★
+     它按系统字号固定大小，中文长句挤成一团、不能选中复制，
+     关掉之后线索就没了。横条更大、可复制，还能直接开报告。
+   ══════════════════════════════════════════════════════════════ */
+function bindCrashBar(){
+  const bar = $('#crashbar');
+  if(!bar) return;
+  const hide = ()=>{ bar.hidden = true; };
+  const o = $('#cbOpen'), n = $('#cbNew'), x = $('#cbClose');
+  if(o && !o.dataset.b){ o.dataset.b='1'; o.addEventListener('click', ()=>apiCrashOpen()); }
+  if(x && !x.dataset.b){ x.dataset.b='1'; x.addEventListener('click', hide); }
+  if(n && !n.dataset.b){
+    n.dataset.b='1';
+    n.addEventListener('click', ()=>{
+      n.disabled = true;
+      apiCrashMake().then(r=>{
+        n.disabled = false;
+        if(r && r.ok){ toast('已生成：' + r.name); apiCrashOpen(); }
+        else toast('生成失败：' + ((r && r.error) || '未知原因'), 'err');
+      }).catch(()=>{ n.disabled=false; toast('生成失败','err'); });
+    });
+  }
+  apiCrashStatus().then(st=>{
+    if(st && st.previous_crash) bar.hidden = false;
+  }).catch(()=>{});
+}
+
 function opDialog(cfg){
   const host = $('#opendlg');
   if(!host) return;
@@ -1262,7 +1364,7 @@ function bindGpaPage(){
 /* 单门课程一行（含可展开的明细） */
 function renderStats(tasks){
   const t = tasks, s = DATA.summary||{};
-  const todo = t.filter(x=>!x.completed);
+  const todo = t.filter(x=>!isTaskComplete(x));
   const overdue = todo.filter(x=>x.days_left!=null && x.days_left<0).length;
   const week = todo.filter(x=>x.days_left!=null && x.days_left>=0 && x.days_left<=7).length;
   const mp = s.mean_percent;
@@ -1324,10 +1426,22 @@ function isHomework(t){
   return /homework|作业|hw\b/.test(s);
 }
 
+function hasOfficialCompletion(t){
+  return !!(t.graded || t.submitted);
+}
+
+function hasManualCompletion(t){
+  return !!t.manual && !hasOfficialCompletion(t);
+}
+
+function isTaskComplete(t){
+  return !!(t.completed || t.manual || hasOfficialCompletion(t));
+}
+
 /* ══════════ 任务卡片 ══════════
    opts.showMark = 是否显示「我已完成」按钮。
     用户要求：没有紧急待办时自动隐藏，避免界面多余干扰。
-     （已经标记过的卡片永远显示「撤销」，否则会没法反悔） */
+     没有提交或成绩记录的手动标记仍可撤销。 */
 function taskCards(list, opts){
   if(!list.length) return `<div class="empty">暂无</div>`;
   const o = opts || {};
@@ -1335,8 +1449,10 @@ function taskCards(list, opts){
 
   return `<div class="grid">${list.map(t=>{
     const d = t.days_left;
+    const completed = isTaskComplete(t);
+    const manual = hasManualCompletion(t);
     /* 已完成 → 绿色；否则按剩余天数着色 */
-    const col = t.completed ? 'var(--green)'
+    const col = completed ? 'var(--green)'
       : d==null?'var(--blue)': d<0?'var(--red)': d<=1?'var(--red)':
         d<=3?'var(--orange)': d<=7?'var(--yellow)':'var(--green)';
     const cid = t.class_id || '', tid = t.class_id ? (t.url.match(/core_tasks\/(\d+)/)||[])[1] : '';
@@ -1347,20 +1463,19 @@ function taskCards(list, opts){
         状态标签混在里面会被挤来挤去，长标题时还容易和
         「未提交」「截止 xxx」撞在一起，看着很乱。
         它是个**状态**，不是「标签之一」—— 放右上角最合适。 */
-    const doneTag = t.manual
+    const doneTag = manual
       ? `<span class="st" title="你自己标记的完成，只在本机生效">${icon('i-check','sm')}我已完成</span>`
-      : (t.submitted ? `<span class="st">${icon('i-check','sm')}已提交</span>`
-         : (t.graded ? `<span class="st">${icon('i-check','sm')}已评分</span>`
+      : (t.graded ? `<span class="st"${t.submitted?' title="已提交，已评分"':''}>${icon('i-check','sm')}已评分</span>`
+         : (t.submitted ? `<span class="st">${icon('i-check','sm')}已提交</span>`
             : `<span class="st">${icon('i-check','sm')}已完成</span>`));
 
-    /* 按钮：未完成 → 显示「我已完成」（受 showMark 控制）
-             已完成且是手动标记 → 显示「撤销」（永远显示） */
+    /* 手动完成可以撤销。尚未完成时可按设置显示标记按钮。 */
     let mkBtn = '';
-    if(t.completed){
-      if(t.manual) mkBtn = `<button class="mkbtn undo"
+    if(manual){
+      mkBtn = `<button class="mkbtn undo"
         title="撤销标记，恢复为未完成" data-unmk="1"
         >${icon('i-undo','sm')}撤销</button>`;
-    }else if(showMark){
+    }else if(!completed && showMark){
       mkBtn = `<button class="mkbtn"
         title="线下已交纸质版 / 老师未给分？标记后不再提示"
         data-mk="1">${icon('i-check','sm')}我已完成</button>`;
@@ -1368,25 +1483,24 @@ function taskCards(list, opts){
 
     /* 下载键：**只给有附件的任务显示**（用户要求）
        —— 避免每个卡片都挂一个用不上的 ⤓ */
-    const hasDl = !!t.has_attachment && !!tid;
+    const dlBtn = t.has_attachment && tid ? `<button class="dlbtn" title="下载本任务附件"
+        data-dl="${esc(cid)}|${esc(tid)}|${esc(t.title)}">${icon('i-download','sm')}</button>` : '';
+    const actions = (completed ? doneTag : '') + dlBtn + mkBtn;
 
-    return `<div class="card${t.manual?' manual-marked':''}${t.completed?' isdone':''}" style="--c:${col}" data-url="${esc(t.url)}">
-      <div class="cardacts">
-        ${t.completed ? doneTag : ''}
-        ${hasDl?`<button class="dlbtn" title="下载本任务附件"
-          data-dl="${esc(cid)}|${esc(tid)}|${esc(t.title)}">${icon('i-download','sm')}</button>`:''}
-        ${mkBtn}
-      </div>
-      ${t.course?`<div class="cname"><span class="dot"></span>${esc(t.course)}</div>`:''}
+    return `<div class="card${manual?' manual-marked':''}${completed?' isdone':''}" style="--c:${col}" data-url="${esc(t.url)}">
+      ${t.course || actions ? `<div class="cardhead">
+        ${t.course?`<div class="cname"><span class="dot"></span>${esc(t.course)}</div>`:''}
+        ${actions?`<div class="cardacts">${actions}</div>`:''}
+      </div>`:''}
       <div class="h">${esc(t.title)}</div>
       <div class="tags">
-        ${t.completed ? '' : dueTag(d)}
+        ${completed ? '' : dueTag(d)}
         ${t.due_date?`<span class="tag dim">截止 ${esc(t.due_date)}</span>`:''}
         ${t.category?`<span class="tag cat">${esc(t.category)}</span>`:''}
         ${t.kind?`<span class="tag">${esc(t.kind)}</span>`:''}
         ${t.graded&&t.score&&t.score!=='N/A'
           ? `<span class="tag grade">${esc(t.score)}</span>` :''}
-        ${(!t.completed && t.pending)?'<span class="tag dim">未提交</span>':''}
+        ${(!completed && t.pending)?'<span class="tag dim">未提交</span>':''}
       </div>
     </div>`;
   }).join('')}</div>`;
@@ -1506,13 +1620,26 @@ function hm(iso){
   const m2 = /[T ](\d{2}:\d{2})/.exec(iso);
   return m2 ? m2[1] : '';
 }
-function minsUntil(iso){
+function lessonTime(iso){
   if(!iso) return null;
   /*  同时认 T 分隔和空格分隔（节次表用空格 + 秒） */
-  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(iso);
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/.exec(iso);
   if(!m) return null;
-  const t = new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5]);
-  return Math.round((t - new Date()) / 60000);
+  return new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +(m[6] || 0)).getTime();
+}
+function minsUntil(iso, now = Date.now()){
+  const time = lessonTime(iso);
+  return time == null ? null : Math.round((time - now) / 60000);
+}
+function lessonStatus(l, now){
+  const start = lessonTime(l.start), end = lessonTime(l.end);
+  const mins = start == null ? null : Math.round((start - now) / 60000);
+  if(end != null && end <= now) return {phase:'past', mins};
+  if(start != null && start <= now && end != null) return {phase:'now', mins};
+  if(start != null && start > now && mins <= 30 && l.day === todayISO(now)){
+    return {phase:'soon', mins};
+  }
+  return {phase:'later', mins};
 }
 function countdownText(mins){
   if(mins==null) return '';
@@ -1535,6 +1662,7 @@ function whenText(lesson, mins){
   const today = todayISO();
   if(lesson.day === today){
     if(mins < 0) return '已结束';
+    if(mins === 0) return '即将上课';
     return `${countdownText(mins)}上课`;
   }
 
@@ -1572,26 +1700,22 @@ function dayHint(day){
 /* ══════════ 下一节课查找（跨天） ══════════
    关键：不能只看今天 —— 今天课全上完后仍应显示「明天第一节」。
    返回 {lesson, mins, running, dayLabel} 或 null。 */
-function findNextLesson(lessons){
+function findNextLesson(lessons, now = Date.now()){
   if(!lessons || !lessons.length) return null;
 
   /* 正在上的课优先 */
-  const running = lessons.find(l=>{
-    const a = minsUntil(l.start), b = minsUntil(l.end);
-    return a!=null && b!=null && a<=0 && b>0;
-  });
-  if(running) return {lesson: running, mins: minsUntil(running.start),
+  const running = lessons.find(l => lessonStatus(l, now).phase === 'now');
+  if(running) return {lesson: running, mins: minsUntil(running.start, now),
                       running: true};
 
   /* 最近的未来课（不限今天） */
-  let best = null, bestM = null;
+  let best = null, bestStart = Infinity;
   for(const l of lessons){
-    const m = minsUntil(l.start);
-    if(m==null || m<=0) continue;
-    if(bestM==null || m<bestM){ best = l; bestM = m; }
+    const start = lessonTime(l.start);
+    if(start != null && start > now && start < bestStart){ best = l; bestStart = start; }
   }
   if(!best) return null;
-  return {lesson: best, mins: bestM, running: false};
+  return {lesson: best, mins: minsUntil(best.start, now), running: false};
 }
 
 function tomorrowISO(){
@@ -1600,15 +1724,9 @@ function tomorrowISO(){
 }
 
 /* 课表行：单行紧凑布局（时间 | 课程 | 教室 | 状态） */
-function lessonCard(l, opts){
-  const o = opts || {};
-  const mins = minsUntil(l.start);
-  const endM = minsUntil(l.end);
-  const running = mins!=null && mins<=0 && endM!=null && endM>0;
-  const past = endM!=null && endM<=0;
-  /* 「即将开始」只对今天且 30 分钟内的课生效（未来的课不该闪） */
-  const soon = !running && !past && mins!=null && mins<=30
-               && l.day === todayISO();
+function lessonCard(l, now){
+  const {phase, mins} = lessonStatus(l, now);
+  const running = phase === 'now', past = phase === 'past', soon = phase === 'soon';
 
   const col = running ? 'var(--green)'
     : past ? 'var(--dim)'
@@ -1651,7 +1769,9 @@ function lessonCard(l, opts){
     ? esc(hm(l.start))
     : (esc(hm(l.start)) + (l.end ? '–' + esc(hm(l.end)) : ''));
 
-  return `<div class="${cls}" style="--c:${col}">
+  return `<div class="${cls}" style="--c:${col}"
+      data-lesson-phase="${phase}" data-start="${esc(l.start||'')}"
+      data-end="${esc(l.end||'')}" data-day="${esc(l.day||'')}">
     <span class="st">${timeTxt}</span>
     <span class="sj">${esc(title)}</span>
     ${flag}
@@ -1740,22 +1860,16 @@ function applyLook(o){
 let LOOK = null;
 
 
-/* ══════════ 浏览器选择（0.5.2）══════════
-   之前写死 Edge，且只能手改 data/browser.json —— 一般用户根本不知道有这个文件。
-   现在设置面板里直接选：自动 / Edge / Chrome / Brave / Chromium，
-   并且可以打开「复用日常浏览器的登录」，省掉重新登录。 */
-
-let BROWSER_CUR = 'auto';
-let BROWSER_REUSE = false;
+/* ══════════ 组件浏览器选择 ══════════ */
 
 function apiBrowserGet(){
   if(window.pywebview?.api?.browser_get)
     return window.pywebview.api.browser_get();
   return Promise.resolve({ok:false, error:'当前模式不支持'});
 }
-function apiBrowserSet(browser, reuse){
+function apiBrowserSet(browser){
   if(window.pywebview?.api?.browser_set)
-    return window.pywebview.api.browser_set(browser, !!reuse);
+    return window.pywebview.api.browser_set(browser);
   return Promise.resolve({ok:false, error:'当前模式不支持'});
 }
 
@@ -1849,11 +1963,8 @@ function loadBrowserSettings(){
   apiBrowserGet().then(st=>{
     if(!st || !st.ok){ row.hidden = true; return; }
     const inst = st.installed || [];
-    if(!inst.length){ row.hidden = true; return; }
     row.hidden = false;
-
-    BROWSER_CUR = st.browser || 'auto';
-    BROWSER_REUSE = !!st.reuse;
+    const current = st.browser || 'auto';
 
     const items = [{key:'auto', name:'自动'}]
       .concat(inst.map(x=>({key:x.key, name:x.name})));
@@ -1861,14 +1972,13 @@ function loadBrowserSettings(){
     if(pick){
       pick.innerHTML = items.map(it=>
         '<button data-bk="' + esc(it.key) + '"' +
-        (it.key === BROWSER_CUR ? ' class="on"' : '') + '>' +
+        (it.key === current ? ' class="on"' : '') + '>' +
         esc(it.name) + '</button>').join('');
       pick.querySelectorAll('[data-bk]').forEach(btn=>{
         btn.addEventListener('click', ()=>{
           const k = btn.getAttribute('data-bk') || 'auto';
-          apiBrowserSet(k, BROWSER_REUSE).then(r=>{
+          apiBrowserSet(k).then(r=>{
             if(r && r.ok){
-              BROWSER_CUR = k;
               toast('已切换浏览器：' + (k === 'auto' ? '自动' : k));
               loadBrowserSettings();
             }else{
@@ -1881,11 +1991,11 @@ function loadBrowserSettings(){
 
     const val = $('#setBrowserVal');
     if(val){
-      if(BROWSER_CUR === 'auto'){
+      if(current === 'auto'){
         val.textContent = '自动' + (st.active ? '（当前 ' + st.active + '）' : '');
       }else{
-        const hit = items.find(i=>i.key === BROWSER_CUR);
-        val.textContent = hit ? hit.name : BROWSER_CUR;
+        const hit = items.find(i=>i.key === current);
+        val.textContent = hit ? hit.name : current;
       }
     }
     const desc = $('#setBrowserDesc');
@@ -1895,44 +2005,6 @@ function loadBrowserSettings(){
         : '没检测到可用的 Chromium 浏览器（Edge / Chrome / Brave / Chromium 装一个即可）';
     }
 
-    const rw = $('#setReuse');
-    if(rw){
-      rw.classList.toggle('on', BROWSER_REUSE);
-      const rd = $('#setReuseDesc');
-      if(rd){
-        if(BROWSER_REUSE && st.reuse_note){
-          /*  后端会告诉我们「这次能不能真复用」——
-              浏览器开着的时候只能退回独立 profile，
-              这件事必须让用户看见，否则他会以为开关没生效 */
-          rd.textContent = st.reuse_note;
-        }else{
-          rd.textContent = BROWSER_REUSE
-            ? '直接用你平时那个浏览器里的登录态（那个浏览器要先退出）'
-            : '开启后直接用你平时那个浏览器里的登录态，不用再登一次';
-        }
-      }
-      rw.onclick = ()=>{
-        BROWSER_REUSE = !BROWSER_REUSE;
-        apiBrowserSet(BROWSER_CUR, BROWSER_REUSE).then(r=>{
-          if(r && r.ok){
-            rw.classList.toggle('on', BROWSER_REUSE);
-            if(rd){
-              rd.textContent = BROWSER_REUSE
-                ? '直接用你平时那个浏览器里的登录态（那个浏览器要先退出）'
-                : '开启后直接用你平时那个浏览器里的登录态，不用再登一次';
-            }
-            toast(BROWSER_REUSE ? '会复用日常浏览器的登录态'
-                                : '已改为使用独立数据目录');
-          }else{
-            BROWSER_REUSE = !BROWSER_REUSE;      /* 失败就回退 */
-            toast('保存失败：' + ((r && r.error) || '未知原因'), 'err');
-          }
-        }).catch(()=>{
-          BROWSER_REUSE = !BROWSER_REUSE;
-          toast('保存失败', 'err');
-        });
-      };
-    }
   }).catch(()=>{ row.hidden = true; });
 }
 
@@ -2394,23 +2466,46 @@ function bindSettings(){
 
 let TM_ITEMS = [];
 let TM_KEY = '';
-/*  Teams 的状态快照（有没有同步过、多少条）。
-    标签栏的徽章要用它区分「没同步过」和「同步过但没消息」。 */
-let TM_STATUS_CACHE = {};
 
 function tmEsc(s){
-  return String(s == null ? '' : s)
-    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return esc(s);
 }
 
 /* 高亮搜索词（先转义再做标记，避免 XSS） */
+/*  @提及高亮（0.7.0）
+    Teams 里 @名字 是彩色加粗。这里在已转义文本上再替换一次，
+    只认 @ 后紧跟的连续非空白字符，不要点掉邮箱里的 @。 */
+/*  附件类型（0.7.0）：按扩展名给不同色标 */
+function tmFileKind(name){
+  const n = String(name || '').toLowerCase();
+  const m = n.match(/\.([a-z0-9]{1,6})$/);
+  const ext = m ? m[1] : '';
+  if(ext === 'pdf') return {k:'pdf', label:'PDF'};
+  if(['doc','docx','rtf','odt','pages'].indexOf(ext) >= 0) return {k:'doc', label:'DOC'};
+  if(['xls','xlsx','csv','ods','numbers'].indexOf(ext) >= 0) return {k:'xls', label:'XLS'};
+  if(['ppt','pptx','key','odp'].indexOf(ext) >= 0) return {k:'ppt', label:'PPT'};
+  if(['png','jpg','jpeg','gif','webp','bmp','svg'].indexOf(ext) >= 0) return {k:'img', label:'IMG'};
+  if(['zip','rar','7z','tar','gz'].indexOf(ext) >= 0) return {k:'zip', label:'ZIP'};
+  return {k:'file', label:'文件'};
+}
+
+function tmMentions(html){
+  if(!html) return html;
+  return String(html).replace(/(^|[\s（(])@([\u4e00-\u9fa5A-Za-z0-9._\-]{1,24})/g,
+    (m, pre, name) => pre + '<span class="tm-at">@' + name + '</span>');
+}
+
 function tmHilite(text, kw){
-  const safe = tmEsc(text);
-  if(!kw) return safe;
-  try{
-    const re = new RegExp('(' + kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi');
-    return safe.replace(re, '<mark>$1</mark>');
-  }catch(e){ return safe; }
+  const terms = tmSearchTerms(kw);
+  if(!terms.length) return tmEsc(text);
+  const escaped = terms.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const re = new RegExp('(' + escaped.join('|') + ')', 'gi');
+  return String(text ?? '').split(re).map((part, i) =>
+    i % 2 ? '<mark>' + tmEsc(part) + '</mark>' : tmEsc(part)).join('');
+}
+
+function tmSearchTerms(keyword){
+  return String(keyword || '').toLowerCase().split(/[\s,，、;；]+/).filter(Boolean);
 }
 
 /* ══════════ 反应徽章 ══════════
@@ -2426,8 +2521,19 @@ function tmReactions(list, small){
   const arr = list || [];
   if(!arr.length) return '';
   const cls = small ? 'tm-reas sm' : 'tm-reas';
-  const one = r => `<span class="tm-rea"><i>${tmEsc(String(r.emoji||''))}</i
-    ><b>${tmEsc(String(r.n == null ? 1 : r.n))}</b></span>`;
+  /*  ★ 回应块的两处老毛病 ★
+        ① emoji 为空时只剩一个「1」，看不出是在数什么；
+        ② 没有悬停说明，不知道是谁点的。
+      这里补上：空 emoji 用「赞」的符号兜底，计数为 1 时省略数字，
+      title 里写清「N 个回应」。 */
+  const one = r => {
+    const e = String(r.emoji || '').trim() || '👍';
+    const n = (r.n == null ? 1 : Number(r.n) || 1);
+    const who = (r.users && r.users.length) ? r.users.join('、') : '';
+    const tip = e + '　' + n + ' 个回应' + (who ? '：' + who : '');
+    return `<span class="tm-rea" title="${tmEsc(tip)}"><i>${tmEsc(e)}</i>`
+      + (n > 1 ? `<b>${tmEsc(String(n))}</b>` : '') + '</span>';
+  };
   return `<div class="${cls}">${arr.map(one).join('')}</div>`;
 }
 
@@ -2437,7 +2543,7 @@ function tmSetStatus(html, ok){
   if(txt) txt.innerHTML = html;
   /*  ★ 整页那一版的状态栏也要跟着 —— 两个视图共用同一份数据，
       只更新弹窗的话，切到整页会看到过时的「还没同步过」。 */
-  tmPageStatus(html, ok);
+  if(!TM_JOB) tmPageStatus(html, ok);
 }
 
 function tmRender(){
@@ -2472,7 +2578,7 @@ function tmRender(){
   /* 按日期分组（新的在前） */
   const byDate = {};
   items.forEach(it=>{
-    const d = it.date || '未标注日期';
+    const d = it.date || '（无日期）';
     (byDate[d] = byDate[d] || []).push(it);
   });
   const dates = Object.keys(byDate).sort().reverse();
@@ -2493,7 +2599,7 @@ function tmRender(){
           <span class="tm-t">${tmHilite(it.title || '消息', kw)}</span>
           <span class="tm-d">${tmEsc((it.timeLabel||'').slice(0,18))}</span>
         </div>
-        ${txt ? `<div class="tm-p">${tmHilite(txt, kw)}</div>` : ''}
+        ${txt ? `<div class="tm-p">${tmMentions(tmHilite(txt, kw))}</div>` : ''}
         ${tmReactions(it.reactions)}
         <div class="tm-m">
           ${isEc ? '<span class="tm-tag">EC</span>' : ''}
@@ -2515,89 +2621,233 @@ function tmRender(){
   box.querySelectorAll('[data-tmi]').forEach(el=>{
     el.addEventListener('click', e=>{
       if(e.target.tagName === 'MARK') return;
+      const det = e.target.closest && e.target.closest('.tm-detail');
+      if(det){
+        e.stopPropagation();
+        const box2 = el.closest('#page-tm');
+        const idx = el.getAttribute('data-tp') || '';
+        const parts = idx.split('|');
+        const want = TM_LAST_ITEMS.find(x =>
+          (x.team||'') === parts[0] && (x.channel||'') === parts[1]);
+        if(want) tmOpenDetail(want);
+        return;
+      }
+      const more = e.target.closest && e.target.closest('.tm-rmore');
+      if(more){
+        e.stopPropagation();
+        el.classList.toggle('open');
+        const inner = el.querySelectorAll('.tm-rep.more').length;
+        more.textContent = el.classList.contains('open')
+          ? '收起回复'
+          : `展开全部 ${inner + 3} 条回复`;
+        return;
+      }
       el.classList.toggle('open');
     });
   });
 }
 
-async function tmLoad(keepStatus){
-  let st = {}, items = [], stats = {};
-  try{
-    st = await apiTeamsStatus();
-    /*  全量抓取的结果优先 —— 它覆盖所有团队的所有频道。
-        旧的那份（单频道）只在没抓过全量时兜底。 */
-    const r = await apiTmAll('', '', '');
-    items = (r && r.items) || [];
-    stats = await apiTmStats();
-  }catch(e){}
-
-  TM_ITEMS = items;
-  TM_STATUS_CACHE = st || {};
-  TM_STATS = stats || {};
-  TMP_STATUS_AT = (stats && stats.at) || '';
-
-  /*  keepStatus=true 时只刷新列表，不动状态栏 ——
-      否则刚同步完的结果会被「上次同步 …」立刻盖掉。 */
-  if(!keepStatus){
-    const nT = (stats && stats.nTeams) || 0;
-    const nC = (stats && stats.nChannels) || 0;
-    const at = ((stats && stats.at) || '').slice(5, 16);
-    if(items.length){
-      tmSetStatus(
-        `已收 <b>${nT}</b> 个团队 · <b>${nC}</b> 个频道 · ` +
-        `<b>${items.length}</b> 条消息` +
-        (at ? ` · ${tmEsc(at)}` : ''), true);
-    }else if(st && st.ready){
-      tmSetStatus(
-        `上次同步 <b>${tmEsc((st.updated||'').slice(5,16))}</b>` +
-        ` · EC <b>${st.ec_count}</b> 条 · 其他 <b>${st.post_count}</b> 条`, true);
-    }else{
-      tmSetStatus(st && st.note ? tmEsc(st.note) : '还没同步过');
-    }
-  }
-  tmRender();
-  tmRenderPage();      /*  顶级标签页那一版也要跟着刷 ——
-                          两个视图共用 TM_ITEMS，但布局与交互不同 */
-
-  /* 顺手把标签栏的计数刷一下（徽章的更新在 render 里，
-     但那条路径依赖 DATA 刷新，这里直接补一次） */
-  try{
-    const btm = $('#badge-tm');
-    if(btm && items.length){
-      btm.textContent = items.length > 99 ? '99+' : items.length;
-      btm.title = `已收 ${items.length} 条消息`;
-    }
-  }catch(e){}
+function tmItemsVisible(){
+  return !document.hidden && ((curTab === 4 && ['posts','files'].includes(TM_VIEW)) ||
+    Boolean($('#teampanel')?.classList.contains('open')));
 }
 
-/* ══════════════════════════════════════════════════════════════════
-   Teams 整页（顶级标签）
+function tmItemsLoading(){
+  return Boolean(TM_ACTIVE_LOAD?.includeItems || TM_QUEUED_LOAD?.includeItems);
+}
 
-   与弹窗版的区别：
-     · 整页布局，信息密度更高（弹窗只有 430px 宽）
-     · 多一排「频道」筛选胶囊 —— 能只看某个会话
-     · 状态栏与按钮固定在顶部，滚动时不动
-     · 消息按「频道 → 日期」两级分组（弹窗版只按日期）
+function tmSnapshotLoading(){
+  return Boolean(TM_ACTIVE_LOAD || TM_QUEUED_LOAD);
+}
 
-   为什么要有整页：Teams 里的消息不止 EC 一类 ——
-   作业通知、老师反馈、班级群消息都在里面。
-   弹窗的定位是「快速查 EC」，整页才是「看全部消息」。
+function tmLoad(keepStatus, includeItems = true){
+  const request = {keepStatus:!!keepStatus, includeItems};
+  if(!TM_ACTIVE_LOAD) return tmStartLoad(request);
+  if(!TM_QUEUED_LOAD){
+    TM_QUEUED_LOAD = request;
+    request.promise = new Promise(resolve => { request.resolve = resolve; });
+  }else{
+    TM_QUEUED_LOAD.includeItems ||= includeItems;
+    TM_QUEUED_LOAD.keepStatus &&= request.keepStatus;
+  }
+  return TM_QUEUED_LOAD.promise;
+}
 
-   ★ 「同步」与「全部收一遍」的区别：
-       同步       = 只读当前打开的频道（快，几秒）
-       全部收一遍 = 遍历所有团队的所有频道（慢，约 3 分钟），
-                    但一次就把整个 Teams 收全，之后不用再管
-   ══════════════════════════════════════════════════════════════════ */
+function tmStartLoad(request){
+  request.includeItems = Boolean(request.includeItems && tmItemsVisible());
+  TM_ACTIVE_LOAD = request;
+  const work = tmLoadSnapshot(request);
+  const next = (success)=>{
+    TM_ACTIVE_LOAD = null;
+    const queued = TM_QUEUED_LOAD;
+    TM_QUEUED_LOAD = null;
+    if(queued) queued.resolve(tmStartLoad(queued));
+    else if(success === false && !TM_JOB) tmRefreshPageView();
+  };
+  work.then(next, next);
+  return work;
+}
+
+function tmRefreshPageView(){
+  if(curTab === 4 && !document.hidden) tmRenderSnapshot();
+  else TM_VIEW_DIRTY = true;
+}
+
+async function tmLoadSnapshot({keepStatus, includeItems}){
+  if(!TM_CATALOG_READY && !keepStatus && !TM_JOB) tmPageStatus('正在读取本地 Teams 目录…', false);
+  try{
+    const snapshot = await apiTmSnapshot(includeItems);
+    if(!snapshot?.ok) throw Error(snapshot?.error || '收不到本地 Teams 数据');
+    const updateItems = includeItems && snapshot.itemsLoaded !== false;
+    TM_CATALOG_READY = true;
+    if(Number.isSafeInteger(snapshot.catalogRevision)){
+      TM_CATALOG_REVISION = Math.max(TM_CATALOG_REVISION, snapshot.catalogRevision);
+    }
+    const archiveRevision = snapshot.archiveRevision;
+    if(Number.isSafeInteger(archiveRevision)){
+      TM_ARCHIVE_REVISION = Math.max(TM_ARCHIVE_REVISION, archiveRevision);
+      if(updateItems) TM_ITEMS_ARCHIVE_REVISION = Math.max(TM_ITEMS_ARCHIVE_REVISION, archiveRevision);
+    }
+    TM_STATS = snapshot.stats || {};
+    TM_SOURCE = snapshot.source || '';
+    TMP_STATUS_AT = TM_STATS.at || '';
+    if(updateItems){
+      TM_ITEMS_READY = true;
+      TM_ITEMS = snapshot.items || [];
+    }
+
+    const count = TM_SOURCE === 'crawl' ? (TM_STATS.nPosts ?? TM_ITEMS.length) : TM_ITEMS.length;
+    const hasChannels = tmReadableCatalog(TM_STATS.teams || []);
+    const info = TM_SOURCE === 'crawl' && hasChannels
+      ? `归档 ${TM_STATS.nTeams} 个团队 · ${TM_STATS.nChannels} 个频道 · ${count} 条帖子`
+      : count || TM_SOURCE === 'single' ? `本地旧记录 · ${count} 条消息` : '尚未读取到可用的 Teams 频道';
+    if(!keepStatus && !TM_JOB) tmSetStatus(info, hasChannels || count > 0);
+    if(updateItems && $('#teampanel')?.classList.contains('open')) tmRender();
+    tmRefreshPageView();
+    tmBadge();
+    tmReadOnDemand();
+    return true;
+  }catch(e){
+    if(!TM_JOB){
+      tmPageStatus(`读取 Teams 缓存失败：${tmEsc(e.message || e)}`, false);
+    }
+    return false;
+  }
+}
+
+function tmEnsureCache(){
+  if(tmItemsVisible()){
+    if((!TM_ITEMS_READY || TM_ITEMS_ARCHIVE_REVISION < TM_ARCHIVE_REVISION) && !tmItemsLoading()){
+      void tmLoad(false);
+    }
+  }else if(!TM_CATALOG_READY && !tmSnapshotLoading()){
+    void tmLoad(false, false);
+  }
+}
+
+function tmReadableCatalog(teams){
+  return teams.some(team => (team.channels || []).some(channel => channel.id));
+}
+
+function tmReadOnDemand(){
+  if(curTab !== 4 || !TM_CATALOG_READY || !window.pywebview?.api?.tm_crawl ||
+     tmPageAction._busy || TM_AUTH_RETRY) return;
+  const teams = TM_STATS.teams || [];
+  if(!tmReadableCatalog(teams)){
+    if(!TM_JOB && !TM_AUTO_CATALOG_STARTED) void tmRun({catalog:true});
+    return;
+  }
+  const team = teams.find(team => team.key === TM_TEAM);
+  const channel = (team?.channels || []).find(channel => channel.key === TM_CH);
+  const pending = TM_VIEW !== 'directory' && channel?.id &&
+    TM_PENDING_CHANNEL_READ === tmScopeKey(team.key, channel.key);
+  const needsChannelRead = pending && (!tmHistoryComplete(channel) || tmRefreshDue(channel.checkedAt));
+  if(TM_JOB){
+    if(needsChannelRead && TM_JOB.deep && !TM_JOB.channel &&
+       TM_JOB.priority !== TM_PENDING_CHANNEL_READ && window.pywebview?.api?.tm_prioritize){
+      TM_JOB.priority = TM_PENDING_CHANNEL_READ;
+      void Promise.resolve(window.pywebview.api.tm_prioritize(team.key, channel.key)).catch(()=>{});
+    }
+    return;
+  }
+  if(pending){
+    TM_PENDING_CHANNEL_READ = '';
+    if(needsChannelRead){
+      void tmRun({deep:!tmHistoryComplete(channel), team:team.key, channel:channel.key});
+      return;
+    }
+  }
+  if(!TM_AUTO_UPDATE_STARTED && !TM_AUTO_UPDATE_TIMER && tmArchivePlan()){
+    TM_AUTO_UPDATE_TIMER = setTimeout(()=>{
+      TM_AUTO_UPDATE_TIMER = 0;
+      if(curTab !== 4 || TM_JOB || tmPageAction._busy || TM_AUTH_RETRY || TM_AUTO_UPDATE_STARTED) return;
+      const plan = tmArchivePlan();
+      if(plan) void tmRun(plan);
+    }, 1800);
+  }
+}
+
+function tmHistoryComplete(channel){
+  return channel?.historyComplete === true;
+}
+
+function tmRefreshDue(checkedAt){
+  const last = Date.parse(String(checkedAt || '').replace(' ', 'T'));
+  return !Number.isFinite(last) || Date.now() - last >= 60000;
+}
+
+function tmArchivePlan(){
+  const channels = (TM_STATS.teams || []).flatMap(t => t.channels || []).filter(c => c.id);
+  const deep = channels.some(c => !tmHistoryComplete(c));
+  return deep || channels.some(c => tmRefreshDue(c.checkedAt)) ? {deep} : null;
+}
+
+function tmScopeKey(team, channel){
+  return JSON.stringify([team, channel]);
+}
+
+function tmBadge(){
+  const badge = $('#badge-tm');
+  if(!badge) return;
+  const count = TM_SOURCE === 'crawl' ? (TM_STATS.nPosts ?? TM_ITEMS.length) : TM_ITEMS.length;
+  const ready = count || tmReadableCatalog(TM_STATS.teams || []);
+  badge.textContent = ready ? (count > 99 ? '99+' : count) : '—';
+  badge.title = ready ? `本地有 ${count} 条 Teams 消息` : '尚未读到可用频道';
+}
+/* Teams 整页。目录和帖子分别懒加载，后台收取期间复用本地缓存。 */
 
 let TM_CH = '';          /* 频道筛选：空 = 全部 */
 let TM_TEAM = '';        /* 团队筛选：空 = 全部团队（两级导航的第一级） */
 let TMP_STATUS_AT = '';  /* 这批缓存是什么时候抓的（用来提示「太旧了」） */
 let TM_PAGE_KEY = '';    /* 整页的搜索词（与弹窗各自独立） */
+let TM_CHANNEL_KEYWORD = '';
 let TM_STATS = {};       /* 全量抓取的概览（团队/频道/条数/时间） */
-/*  Teams 主内容的分区：posts（帖子）/ files（文件） */
-let TM_VIEW = 'posts';
+let TM_SOURCE = '';
+let TM_CATALOG_REVISION = 0;
+let TM_ARCHIVE_REVISION = 0;
+let TM_ITEMS_ARCHIVE_REVISION = 0;
+let TM_CATALOG_READY = false;
+let TM_ITEMS_READY = false;
+let TM_ACTIVE_LOAD = null;
+let TM_QUEUED_LOAD = null;
+let TM_VIEW_DIRTY = false;
+let TM_JOB = null;
+let TM_AUTO_CATALOG_STARTED = false;
+let TM_AUTO_UPDATE_STARTED = false;
+let TM_AUTO_UPDATE_TIMER = 0;
+let TM_PENDING_CHANNEL_READ = '';
+let TM_AUTH_RETRY = null;
+let TM_AUTH_RESUME = null;
+let TM_VIEW = 'directory';
+/*  只看有附件的帖子（Teams 的筛选习惯） */
+let TM_ONLY_ATT = false;
+/*  帖子排序：date（默认，最新在前）/ replies / atts */
+let TM_SORT = 'date';
+/*  分批渲染：一次最多进 DOM 多少条（深归档后可能上万条） */
+let TM_SHOWN = 60;
+const TM_PAGE_SIZE = 60;
+let TM_LAST_ITEMS = [];
 
-let TM_CRAWL_TIMER = null;
 
 /*  ★ 停止正在进行的 Teams 抓取 ★
    深度归档最长要跑 90 分钟，以前点下去就停不下来，
@@ -2609,80 +2859,590 @@ function apiTmCrawlCancel(){
   return Promise.resolve({ok:false, error:'当前模式不支持'});
 }
 
-/* 把所有频道整理出来（去重、排序、带条数）。
-   同一个频道名可能在多个团队里出现，所以用「团队 / 频道」做键，
-   但显示上只写频道名（够认了）。 */
-/* 团队清单（团队名 → 消息数），按条数降序 —— 两级导航的第一级 */
-function tmTeams(){
-  const m = {};
-  (TM_ITEMS || []).forEach(it=>{
-    const t = (it.team || '').trim() || '未标注团队';
-    m[t] = (m[t] || 0) + 1;
-  });
-  return Object.entries(m).sort((a,b)=> b[1] - a[1]);
+function tmTeamLabel(team){
+  return team.name || '来源名称待确认';
 }
 
-function tmChannels(){
-  const m = {};
-  (TM_ITEMS || []).forEach(it=>{
-    const c = (it.channel || '').trim() || '未标注频道';
-    const t = (it.team || '').trim();
-    const key = t ? `${t} / ${c}` : c;
-    m[key] = (m[key] || 0) + 1;
-  });
-  return Object.entries(m).sort((a,b)=> b[1] - a[1]);
+function tmChannelLabel(channel){
+  return channel.name || '频道名称待确认';
 }
 
-/* 频道胶囊上显示的短名（团队太多时只留频道名，省地方） */
-function tmChanShort(key){
-  const p = key.split(' / ');
-  return p.length > 1 ? p[1] : key;
+function tmSelectScope(team, channel = '', view = channel ? 'posts' : 'directory'){
+  TM_TEAM = team;
+  TM_CH = channel;
+  TM_PENDING_CHANNEL_READ = channel ? tmScopeKey(team, channel) : '';
+  if(view !== TM_VIEW || view === 'posts') TM_PAGE_KEY = '';
+  TM_VIEW = view;
+  TM_SHOWN = TM_PAGE_SIZE;
+  const main = $('#page-tm .tmx-main');
+  if(main) main.scrollTop = 0;
+  tmEnsureCache();
+  tmRenderPage();
+  tmReadOnDemand();
+}
+
+function tmDirectory(teams, selectedTeam){
+  const terms = tmSearchTerms(TM_CHANNEL_KEYWORD);
+  const loading = !TM_CATALOG_READY && tmSnapshotLoading();
+  const reading = TM_JOB?.catalog;
+  const groups = (selectedTeam ? [selectedTeam] : teams).map(team => ({
+    team,
+    channels: (team.channels || []).filter(channel => {
+      const name = [tmTeamLabel(team), tmChannelLabel(channel)].join(' ').toLowerCase();
+      return terms.every(term => name.includes(term));
+    })
+  })).filter(group => group.channels.length || (!terms.length && !reading && group.team.catalog === 'all'));
+  const count = groups.reduce((n, group) => n + group.channels.length, 0);
+  const contents = groups.map(({team, channels}) => `
+    <section class="tmx-channel-group" aria-label="${tmEsc(tmTeamLabel(team))}">
+      <div class="tmx-group-heading">
+        <span class="tmx-av" aria-hidden="true">${tmEsc(tmTeamLabel(team).slice(0,1))}</span>
+        <h3>${tmEsc(tmTeamLabel(team))}</h3>
+        <span>${channels.length} 个频道</span>
+      </div>
+      ${team.error ? `<p class="tmx-group-note">${tmEsc(team.error)}</p>` : ''}
+      ${team.catalog !== 'all' && channels.length
+        ? '<p class="tmx-group-note">完整频道清单待核对</p>' : ''}
+      <div class="tmx-channel-grid">
+        ${channels.map(channel => {
+          const complete = tmHistoryComplete(channel);
+          const status = channel.nPosts
+            ? `${channel.nPosts} 条归档帖子${complete ? '' : ' · 历史待补齐'}`
+            : channel.empty && complete ? '暂无帖子'
+            : channel.error ? '帖子读取失败' : '帖子未收取';
+          return `<button type="button" class="tmx-channel-card"
+                data-tm="${tmEsc(team.key)}" data-ch="${tmEsc(channel.key)}">
+            <span class="tmx-channel-symbol" aria-hidden="true">#</span>
+            <span class="tmx-channel-copy">
+              <strong>${tmEsc(tmChannelLabel(channel))}</strong>
+              <small>${tmEsc(status)}</small>
+            </span>
+            ${icon('i-chevright','sm')}
+          </button>`;
+        }).join('')}
+      </div>
+    </section>`).join('');
+  return `<div class="tmx-directory-bar">
+    <input id="tmCatalogSearch" type="search" aria-label="筛选频道"
+           placeholder="输入频道或团队名称" value="${tmEsc(TM_CHANNEL_KEYWORD)}">
+    ${count || (terms.length && !reading) ? `<span class="tmx-cnt">${count} 个频道</span>` : ''}
+  </div>
+  ${contents || `<div class="tm-empty tmx-directory-empty">
+    <span class="oi">${icon('i-teams','xxl')}</span>
+    <b>${loading ? '正在读取本地频道目录' : reading ? '正在读取 Teams 频道'
+      : terms.length ? '找不到匹配的频道' : '暂未读到可用频道'}</b>
+    ${loading || reading || terms.length ? '' : TM_AUTH_RETRY
+      ? '<div class="tm-empty-sub">从左栏打开 Teams 登录，返回后继续读取。</div>'
+      : '<div class="tm-empty-sub">可用「更新频道目录」重新读取。</div>'}
+  </div>`}`;
+}
+
+/*  ══════════════════════════════════════════════════════════════
+    消息详情侧栏（0.7.0）
+
+    Teams 里点一条消息会展开完整内容。列表里为了密度被截断过
+    （正文 1200 字、回复折叠），详情这里给全：完整正文、全部回复、
+    全部附件，都能直接下载。
+    ══════════════════════════════════════════════════════════════ */
+function tmDetailHost(){
+  let el = document.getElementById('tmDetail');
+  if(el) return el;
+  el = document.createElement('aside');
+  el.id = 'tmDetail';
+  el.className = 'tmx-detail';
+  el.hidden = true;
+  document.body.appendChild(el);
+  return el;
+}
+
+function tmCloseDetail(){
+  const el = document.getElementById('tmDetail');
+  if(el){ el.hidden = true; el.innerHTML = ''; }
+}
+
+function tmOpenDetail(it, kw){
+  const el = tmDetailHost();
+  const reps = it.replies || [];
+  const atts = it.attachments || [];
+  el.innerHTML = `
+    <div class="tdx-grip" id="tdxGrip" title="拖动调整宽度"></div>
+    <div class="tdx-head">
+      <div class="tdx-title">${tmHilite(it.title || '消息', kw)}</div>
+      <span class="tdx-nav">
+        <button class="tdx-nb" id="tdxPrev" title="上一条">‹</button>
+        <button class="tdx-nb" id="tdxNext" title="下一条">›</button>
+      </span>
+      <button class="tdx-copy" id="tdxCopy" title="复制标题与正文">复制</button>
+      <button class="tdx-x" id="tdxClose" title="关闭">
+        <svg class="oi"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="tdx-meta">
+      <span class="tdx-crumb">
+        ${it.team && it.teamKey ? `<button class="tdx-jump" data-jt="${esc(it.teamKey)}">${esc(it.team)}</button>` : ''}
+        ${it.channel && it.channelKey ? `<span class="tdx-sl">/#</span><button class="tdx-jump"
+           data-jt="${esc(it.teamKey || '')}" data-jc="${esc(it.channelKey)}">${esc(it.channel)}</button>` : esc(it.channel || '')}
+      </span>
+      ${it.date ? `<span>· ${esc(it.date)}</span>` : ''}
+      ${it.timeLabel ? `<span>· ${esc(it.timeLabel)}</span>` : ''}
+    </div>
+    <div class="tdx-role">${esc(it.author || '未知作者')}</div>
+    ${tmReactions(it.reactions)}
+    ${it.file_text ? `<div class="tdx-sec">PDF 文字</div>
+      <div class="tdx-pdf">${tmMentions(tmHilite(it.file_text, kw))}</div>` : ''}
+    <div class="tdx-body">${tmMentions(tmHilite(it.text || '（没有正文）', kw))}</div>
+    ${atts.length ? `<div class="tdx-sec">附件 ${atts.length} 个</div>
+      <div class="tm-atts">${atts.map(a=>
+        `<span class="tdx-att">
+           ${tmAttachmentButton(a)}
+           ${a.url ? `<button class="tdx-open" data-open="${tmEsc(a.url)}"
+                   title="在浏览器里打开">打开原件</button>` : ''}
+         </span>`
+      ).join('')}</div>` : ''}
+    ${reps.length ? `<div class="tdx-sec">回复 ${reps.length} 条</div>
+      <div class="tdx-reps">${reps.map(r=>`
+        <div class="tdx-rep">
+          <b>${esc(r.author || '')}</b>
+          <span class="tm-rt">${esc((r.time||'').slice(0,16))}</span>
+          <div>${tmMentions(tmHilite(esc(r.text || ''), kw))}</div>
+        </div>`).join('')}</div>` : ''}
+  `;
+  el.hidden = false;
+  /*  宽度可拖动并记住（Teams 的侧栏也能拉宽） */
+  try{
+    const saved = parseInt(localStorage.getItem('tmDetailW') || '', 10);
+    if(saved >= 320 && saved <= 900) el.style.width = saved + 'px';
+  }catch(e){}
+  const grip = el.querySelector('#tdxGrip');
+  if(grip){
+    grip.addEventListener('mousedown', ev=>{
+      ev.preventDefault();
+      const startX = ev.clientX;
+      const startW = el.getBoundingClientRect().width;
+      const move = e2=>{
+        const w = Math.min(900, Math.max(320, startW + (startX - e2.clientX)));
+        el.style.width = w + 'px';
+      };
+      const up = ()=>{
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        try{ localStorage.setItem('tmDetailW', String(Math.round(el.getBoundingClientRect().width))); }catch(e){}
+      };
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
+  }
+
+  el.querySelector('#tdxClose')?.addEventListener('click', tmCloseDetail);
+  const nav = (step)=>{
+    const arr = TM_LAST_ITEMS || [];
+    const i = arr.indexOf(it);
+    if(i < 0) return;
+    const j = i + step;
+    if(j < 0 || j >= arr.length) return;
+    tmOpenDetail(arr[j], TM_PAGE_KEY.trim());
+  };
+  /*  点详情里的团队/频道 → 直接跳过去（Teams 里也是这样导航） */
+  el.querySelectorAll('.tdx-jump').forEach(b=>{
+    b.addEventListener('click', e=>{
+      e.stopPropagation();
+      const jt = b.getAttribute('data-jt') || '';
+      const jc = b.getAttribute('data-jc') || '';
+      tmCloseDetail();
+      tmSelectScope(jt, jc);
+    });
+  });
+
+  el.querySelector('#tdxPrev')?.addEventListener('click', ()=>nav(-1));
+  el.querySelector('#tdxNext')?.addEventListener('click', ()=>nav(1));
+
+  el.querySelector('#tdxCopy')?.addEventListener('click', ()=>{
+    const txt = [it.title || '', it.text || ''].filter(Boolean).join('\n\n');
+    const done = ()=>{ toast('已复制正文'); };
+    try{
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(txt).then(done).catch(()=>{
+          toast('复制失败（浏览器限制）', 'err');
+        });
+      }else{
+        const ta = document.createElement('textarea');
+        ta.value = txt; document.body.appendChild(ta);
+        ta.select(); document.execCommand('copy'); ta.remove(); done();
+      }
+    }catch(e){ toast('复制失败', 'err'); }
+  });
+  el.querySelectorAll('.tm-att').forEach(b=>{
+    b.addEventListener('click', e=>{ e.stopPropagation(); tmDownloadAtt(b); });
+  });
+  el.querySelectorAll('[data-open]').forEach(b=>{
+    b.addEventListener('click', e=>{
+      e.stopPropagation();
+      const u = b.getAttribute('data-open') || '';
+      if(u) openURL(u);
+    });
+  });
+}
+
+function tmRenderSnapshot(){
+  const box = $('#page-tm');
+  if(!box) return;
+  const active = document.activeElement;
+  const keepFocus = box.contains(active);
+  if(keepFocus && active.dataset.tmComposing) return;
+
+  const field = keepFocus && active.matches('#tpgKw,#tmCatalogSearch,#tmEcName') ? active : null;
+  let target = keepFocus && active.id ? '#' + CSS.escape(active.id) : '';
+  if(keepFocus && active.matches('.tmx-channel-card,.tmx-team-link,.tmx-channel-link')){
+    const key = name => active.hasAttribute('data-' + name)
+      ? `[data-${name}="${CSS.escape(active.dataset[name])}"]` : '';
+    const type = ['tmx-channel-card','tmx-team-link','tmx-channel-link'].find(name => active.classList.contains(name));
+    target = '.' + type + key('tm') + key('ch');
+  }
+  const postKey = row => {
+    const item = TM_LAST_ITEMS[Number(row.dataset.i)];
+    return item && JSON.stringify([
+      item.teamKey || item.team, item.channelKey || item.channel, item.author, item.time,
+      (item.title || '').slice(0,60), (item.text || '').slice(0,80)
+    ]);
+  };
+  const expanded = new Set(Array.from(box.querySelectorAll('.tm-item.open'), postKey));
+  tmRenderPage();
+  TM_VIEW_DIRTY = false;
+  if(expanded.size){
+    box.querySelectorAll('.tm-item').forEach(row=>{
+      if(!expanded.has(postKey(row))) return;
+      row.classList.add('open');
+      const more = row.querySelector('.tm-rmore');
+      if(more){
+        more.textContent = '收起回复';
+        more.setAttribute('aria-expanded', 'true');
+      }
+    });
+  }
+  const current = target && box.querySelector(target);
+  if(current){
+    current.focus({preventScroll:true});
+    if(field) current.setSelectionRange(field.selectionStart, field.selectionEnd, field.selectionDirection);
+  }
+}
+
+function tmChannelTabs(ecAvailable){
+  return `<div class="tmx-tabs">
+    <button class="tmx-tab ${TM_VIEW==='posts'?'on':''}" data-view="posts">
+      ${icon('i-list','sm')}<span>帖子</span></button>
+    <button class="tmx-tab ${TM_VIEW==='files'?'on':''}" data-view="files">
+      ${icon('i-folder','sm')}<span>文件</span></button>
+    ${ecAvailable ? `<button class="tmx-tab ${TM_VIEW==='roster'?'on':''}" data-view="roster">
+      ${icon('i-search','sm')}<span>名单搜索</span></button>` : ''}
+  </div>`;
+}
+
+const TM_EC_STATES = new Map();
+let TM_EC_ACTIVE = null;
+
+function tmEcRosterChannel(channel){
+  return String(channel?.name || '').normalize('NFKC')
+    .trim().replace(/\s+/g, ' ').toLowerCase() === 'english corner roster';
+}
+
+function tmEcPanel(team, channel){
+  const key = tmScopeKey(team, channel);
+  if(!TM_EC_STATES.has(key)){
+    TM_EC_STATES.set(key, {team, channel, key, query:'', results:[], limit:TM_PAGE_SIZE,
+      serial:0, resultRevision:0});
+  }
+  const state = TM_EC_STATES.get(key);
+  return `<section id="tmEcRoster" data-scope="${tmEsc(key)}" aria-label="EC PDF 名单">
+    <div class="tmx-ec-toolbar">
+      <span id="tmEcCoverage" role="status">正在读取 PDF 索引…</span>
+      <button class="tpg-btn" id="tmEcIndex" type="button" disabled>更新 PDF 索引</button>
+      <button class="tpg-btn" id="tmEcCancel" type="button" hidden>停止索引</button>
+      <button class="tpg-btn" id="tmEcLogin" type="button" hidden>在组件浏览器登录附件站点</button>
+    </div>
+    <p id="tmEcNotice" class="tmx-ec-notice" role="status" hidden></p>
+    <form class="tpg-search tmx-ec-search" role="search" aria-label="EC 名单搜索">
+      <input id="tmEcName" type="text" aria-label="搜索 PDF 名单中的名字"
+        placeholder="输入姓名，忽略大小写" value="${tmEsc(state.query)}">
+      <button type="submit" class="tpg-btn">搜索</button>
+    </form>
+    <div id="tmEcResults"></div>
+  </section>`;
+}
+
+function tmEcRender(state){
+  const host = $('#tmEcRoster');
+  if(!host || host.dataset.scope !== state.key) return;
+  const status = state.status;
+  const working = Boolean(state.starting || status?.running);
+  const coverage = status ? [
+    `已完整索引 ${status.indexed}/${status.total} 份 PDF`,
+    status.partial ? `${status.partial} 份部分可搜` : '',
+    status.pending ? `${status.pending} 份待处理` : '',
+    status.blocked ? `${status.blocked} 份访问受限` : '',
+    status.failed ? `${status.failed} 份读取失败` : '',
+    working ? `正在索引 · 已检查 ${status.processed || 0} 份` : ''
+  ].filter(Boolean).join(' · ') : state.statusError ? '' : '正在读取 PDF 索引…';
+  const coverageLabel = host.querySelector('#tmEcCoverage');
+  if(coverageLabel.textContent !== coverage) coverageLabel.textContent = coverage;
+
+  const update = host.querySelector('#tmEcIndex');
+  update.disabled = !status?.total || working;
+  const cancel = host.querySelector('#tmEcCancel');
+  cancel.hidden = !working || !window.pywebview?.api?.ec_pdf_cancel;
+  cancel.disabled = Boolean(state.stopping);
+  const login = host.querySelector('#tmEcLogin');
+  login.hidden = !status?.login_url || !window.pywebview?.api?.teams_open_attachment_site;
+  login.disabled = working || Boolean(state.loginOpening);
+  const notice = host.querySelector('#tmEcNotice');
+  notice.textContent = state.notice || state.statusError || '';
+  notice.hidden = !notice.textContent;
+
+  const results = host.querySelector('#tmEcResults');
+  const complete = status && status.indexed === status.total && !status.partial &&
+    !status.pending && !status.blocked && !status.failed;
+  const renderKey = `${state.resultRevision}:${Boolean(complete)}:${status?.total === 0}:${state.limit}`;
+  if(results.dataset.rendered === renderKey) return;
+  results.dataset.rendered = renderKey;
+  if(!state.query.trim()){
+    results.innerHTML = status?.total === 0 ? '<div class="tm-empty">本频道尚未收取到 PDF 附件。</div>' : '';
+  }else if(state.searching){
+    results.innerHTML = '<p class="tmx-ec-notice" role="status">正在搜索…</p>';
+  }else if(state.searchError){
+    results.innerHTML = `<p class="tmx-ec-notice" role="status">${tmEsc(state.searchError)}</p>`;
+  }else if(!state.results.length){
+    const message = complete && status.total > 0 ? '已索引的 PDF 中未找到这个名字。'
+      : status?.total === 0 ? '本频道尚未收取到 PDF 附件。'
+      : '已索引的 PDF 中未找到这个名字，仍有 PDF 未完整索引。';
+    results.innerHTML = `<p class="tmx-ec-notice" role="status">${message}</p>`;
+  }else{
+    results.innerHTML = `<p class="tmx-ec-notice" role="status">找到 ${state.results.length} 条匹配</p>
+      <div class="tmx-files">${state.results.slice(0,state.limit).map(file=>{
+        const url = /^https:\/\//i.test(file.url || '') ? file.url : '';
+        const meta = [file.date, file.page ? '第 ' + file.page + ' 页' : ''].filter(Boolean).join(' · ');
+        return `<article class="tmx-ec-match">
+          <div class="tmx-ec-match-copy">
+            <strong>${tmEsc(file.name || 'PDF 附件')}</strong>
+            ${meta ? `<span class="tmx-ec-meta">${tmEsc(meta)}</span>` : ''}
+            ${file.snippet ? `<p>${tmHilite(file.snippet, state.query)}</p>` : ''}
+          </div>
+          ${url ? `<div class="tmx-ec-actions">
+            <button class="tpg-btn" type="button" data-ec-original="${tmEsc(url)}">打开原 PDF</button>
+            ${tmAttachmentButton({...file, url}, true)}
+          </div>` : ''}
+        </article>`;
+      }).join('')}</div>
+      ${state.results.length > state.limit ?
+        '<button class="tpg-btn tmx-ec-more" id="tmEcMore" type="button">加载更多匹配</button>' : ''}`;
+  }
+}
+
+function tmEcSyncView(){
+  const scope = curTab === 4 && !document.hidden && $('#tmEcRoster')?.dataset.scope;
+  const state = (scope && TM_EC_STATES.get(scope)) || null;
+  if(state === TM_EC_ACTIVE){
+    if(state && state.archiveRevision !== TM_ARCHIVE_REVISION){
+      state.archiveRevision = TM_ARCHIVE_REVISION;
+      void tmEcReadStatus(state);
+    }
+    return;
+  }
+  if(TM_EC_ACTIVE) clearTimeout(TM_EC_ACTIVE.statusTimer);
+  TM_EC_ACTIVE = state;
+  if(state){
+    state.archiveRevision = TM_ARCHIVE_REVISION;
+    void tmEcReadStatus(state);
+    if(state.searching){
+      clearTimeout(state.searchTimer);
+      void tmEcSearch(state);
+    }
+  }
+}
+
+function tmEcSchedule(state){
+  clearTimeout(state.statusTimer);
+  if(state === TM_EC_ACTIVE && (state.starting || state.status?.running)){
+    state.statusTimer = setTimeout(()=>void tmEcReadStatus(state), 1000);
+  }
+}
+
+async function tmEcReadStatus(state){
+  if(state !== TM_EC_ACTIVE || state.reading) return;
+  state.reading = true;
+  try{
+    const status = await window.pywebview?.api?.ec_pdf_status?.(state.team, state.channel);
+    if(!status?.ok) throw Error(status?.error || '无法读取本地 EC PDF 索引');
+    const prior = state.status;
+    state.status = status;
+    state.statusError = '';
+    if(!status.running) state.stopping = false;
+    if(state === TM_EC_ACTIVE){
+      if(!status.running && !state.starting && !state.autoTried && status.pending > 0 &&
+          !status.blocked && !status.login_url){
+        void tmEcIndex(state);
+      }
+      if(state.query.trim() && (status.indexed !== prior?.indexed || status.partial !== prior?.partial)){
+        clearTimeout(state.searchTimer);
+        void tmEcSearch(state);
+      }
+    }
+  }catch(e){
+    state.statusError = e.message;
+  }finally{
+    state.reading = false;
+    tmEcRender(state);
+    tmEcSchedule(state);
+  }
+}
+
+async function tmEcIndex(state){
+  if(state.starting || state.status?.running) return;
+  state.autoTried = true;
+  state.starting = true;
+  state.notice = '';
+  tmEcRender(state);
+  tmEcSchedule(state);
+  try{
+    const result = await window.pywebview?.api?.ec_pdf_index?.(state.team, state.channel);
+    if(!result?.ok) throw Error(result?.error || result?.reason || '未能启动 PDF 索引');
+  }catch(e){
+    state.notice = e.message;
+  }finally{
+    state.starting = false;
+    tmEcRender(state);
+    void tmEcReadStatus(state);
+  }
+}
+
+async function tmEcSearch(state){
+  const query = state.query.trim();
+  if(!query || state !== TM_EC_ACTIVE) return;
+  const serial = ++state.serial;
+  state.searching = true;
+  state.searchError = '';
+  state.resultRevision++;
+  tmEcRender(state);
+  try{
+    const result = await window.pywebview?.api?.ec_pdf_search?.(state.team, state.channel, query);
+    if(serial !== state.serial) return;
+    if(!result?.ok) throw Error(result?.error || '未能搜索 PDF 名单');
+    state.results = result.results || [];
+  }catch(e){
+    if(serial === state.serial) state.searchError = e.message;
+  }finally{
+    if(serial === state.serial){
+      state.searching = false;
+      state.resultRevision++;
+      tmEcRender(state);
+    }
+  }
+}
+
+function tmEcBind(host){
+  const state = TM_EC_STATES.get(host.dataset.scope);
+  const input = host.querySelector('#tmEcName');
+  const applyQuery = (immediate=false)=>{
+    state.query = input.value;
+    state.serial++;
+    state.resultRevision++;
+    state.searching = Boolean(state.query.trim());
+    state.searchError = '';
+    state.results = [];
+    state.limit = TM_PAGE_SIZE;
+    clearTimeout(state.searchTimer);
+    tmEcRender(state);
+    if(!state.searching) return;
+    if(immediate) void tmEcSearch(state);
+    else state.searchTimer = setTimeout(()=>void tmEcSearch(state), 260);
+  };
+  input.addEventListener('compositionstart', ()=>{input.dataset.tmComposing = '1';});
+  input.addEventListener('compositionend', ()=>{
+    delete input.dataset.tmComposing;
+    applyQuery();
+  });
+  input.addEventListener('input', event=>{if(!event.isComposing) applyQuery();});
+  host.querySelector('form').addEventListener('submit', event=>{
+    event.preventDefault();
+    if(!input.dataset.tmComposing) applyQuery(true);
+  });
+  host.addEventListener('click', async event=>{
+    const button = event.target.closest('button');
+    if(!button) return;
+    if(button.classList.contains('tm-att')){
+      void tmDownloadAtt(button);
+    }else if(button.dataset.ecOriginal){
+      openURL(button.dataset.ecOriginal);
+    }else if(button.id === 'tmEcMore'){
+      state.limit += TM_PAGE_SIZE;
+      tmEcRender(state);
+      host.querySelector('#tmEcMore')?.focus();
+    }else if(button.id === 'tmEcIndex'){
+      void tmEcIndex(state);
+    }else if(button.id === 'tmEcCancel'){
+      state.stopping = true;
+      tmEcRender(state);
+      try{
+        const result = await window.pywebview.api.ec_pdf_cancel(state.team, state.channel);
+        if(!result?.ok) throw Error(result?.error || '未能停止索引');
+      }catch(e){
+        state.stopping = false;
+        state.notice = e.message;
+        tmEcRender(state);
+      }
+    }else if(button.id === 'tmEcLogin'){
+      const url = state.status?.login_url;
+      if(!url) return;
+      state.loginOpening = true;
+      tmEcRender(state);
+      try{
+        const result = await window.pywebview.api.teams_open_attachment_site(url);
+        if(!result?.ok) throw Error(result?.error || '未能打开附件站点');
+        state.notice = '已打开附件站点。登录后选择「更新 PDF 索引」。';
+      }catch(e){
+        state.notice = e.message;
+      }finally{
+        state.loginOpening = false;
+        tmEcRender(state);
+      }
+    }
+  });
+  tmEcRender(state);
 }
 
 function tmRenderPage(){
-  /*  ★ 结构模仿 Teams ★
-        左栏图标 → 团队列 → 频道列 → 主内容（帖子 / 文件）
-      业务逻辑沿用原来的：搜索、卡片、附件下载、回复、归档按钮全保留。 */
   const box = document.getElementById('page-tm');
   if(!box) return;
 
   const kw = TM_PAGE_KEY.trim();
-  const ch = TM_CH;
+  const teams = (TM_STATS.teams || []).filter(t => t.key);
+  const team = teams.find(t => t.key === TM_TEAM);
+  const chans = team?.channels || [];
+  const channel = chans.find(c => c.key === TM_CH);
+  if(!team) TM_TEAM = '';
+  if(!channel) TM_CH = '';
+  const directory = TM_VIEW === 'directory';
+  const allFiles = TM_VIEW === 'files' && !team;
+  const ecAvailable = tmEcRosterChannel(channel);
+  const roster = ecAvailable && TM_VIEW === 'roster';
+  TM_LAST_ITEMS = [];
 
-  let items = (TM_ITEMS || []).slice();
-
-  /* 团队筛选（第一级） */
-  if(TM_TEAM){
-    items = items.filter(it => ((it.team || '').trim() || '未标注团队') === TM_TEAM);
-  }
-
-  /* 频道筛选（键是「团队 / 频道」） */
-  if(ch){
-    items = items.filter(it=>{
-      const c = (it.channel||'').trim() || '未标注频道';
-      const t = (it.team||'').trim();
-      return (t ? `${t} / ${c}` : c) === ch;
-    });
-  }
+  const scoped = directory ? [] : TM_ITEMS.filter(it => (!team || it.teamKey === TM_TEAM) &&
+                                       (!channel || it.channelKey === TM_CH));
+  let items = scoped;
 
   /* 搜索：标题 / 正文 / PDF 文字 / 频道 / 人名 / 附件名 / 回复正文 / 日期
      ★ 多词按「同时命中」处理（空格、逗号、顿号、分号都算分隔） */
-  const terms = kw ? kw.toLowerCase().split(/[\s,，、;；]+/).filter(Boolean) : [];
+  const terms = tmSearchTerms(kw);
   if(terms.length){
     items = items.filter(it => {
-      const atts = (it.attachments || []).map(a => a.name || '').join(' ');
+      const atts = (it.attachments || []).map(a => a?.name || (typeof a === 'string' ? a : '')).join(' ');
       const reps = (it.replies || []).map(r =>
         (r.author || '') + ' ' + (r.text || '')).join(' ');
       const blob = ((it.title||'') + ' ' + (it.text||'') + ' ' +
                     (it.file_text||'') + ' ' + (it.file_note||'') + ' ' +
-                    (it.channel||'') + ' ' + (it.author||'') + ' ' +
+                    (it.team||'') + ' ' + (it.channel||'') + ' ' + (it.author||'') + ' ' +
                     (it.date||'') + ' ' + atts + ' ' + reps).toLowerCase();
       return terms.every(t => blob.indexOf(t) >= 0);
     });
   }
-
-  const chans = tmChannels().filter(([key]) =>
-    !TM_TEAM || key.indexOf(TM_TEAM + ' / ') === 0);
 
   /* ── 缓存新鲜度提示 ── */
   let stale = '';
@@ -2696,242 +3456,481 @@ function tmRenderPage(){
         stale = `<div class="tpg-stale">
           ${icon('i-refresh','sm')}
           <span>缓存是 <b>${days} 天前</b> 的（${tmEsc(at.slice(0,10))}）。
-          搜索只能搜到<b>已经抓下来</b>的消息：点「全部收一遍」更新最近的，
+          搜索范围为本地归档。点「更新近期帖子」更新已有频道的近期内容，
           想搜更早的历史就点「深度归档」补全。</span>
         </div>`;
       }
     }
   }
 
-  /* ── 左栏：图标导航（私聊与日历不提供，置灰说明原因） ── */
-  const rail = `<aside class="tmx-rail">
-    <button class="tmx-ico on" title="团队与频道">${icon('i-teams','sm')}<span>团队</span></button>
-    <button class="tmx-ico" data-view="files" title="文件：所有频道的附件">${icon('i-folder','sm')}<span>文件</span></button>
-    <button class="tmx-ico dim" disabled title="私聊不在本程序范围内">${icon('i-list','sm')}<span>聊天</span></button>
-    <button class="tmx-ico dim" disabled title="日历不在本程序范围内">${icon('i-hourglass','sm')}<span>日历</span></button>
+  /* ── 左栏 ── */
+  const rail = `<nav class="tmx-rail" aria-label="Teams 功能">
+    <button class="tmx-ico ${!allFiles?'on':''}" id="tmCatalogHome"
+            title="团队与频道">${icon('i-teams','sm')}<span>团队</span></button>
+    <button class="tmx-ico ${allFiles?'on':''}" id="tmAllFiles"
+            title="所有频道的已收取附件">${icon('i-folder','sm')}<span>文件</span></button>
+    <div class="tmx-disabled-nav">
+      <button type="button" class="tmx-ico dim" aria-disabled="true" aria-describedby="tmChatTip">
+        ${icon('i-list','sm')}<span>聊天</span></button>
+      <span id="tmChatTip" role="tooltip">私聊暂不开发</span>
+    </div>
     <div class="tmx-railsp"></div>
     <button class="tmx-ico" id="tpgOpen" title="在浏览器里打开 Teams">${icon('i-external','sm')}<span>打开</span></button>
-  </aside>`;
+  </nav>`;
 
-  /* ── 团队列 ── */
-  const teams = tmTeams();
-  let sideTeams = '<aside class="tmx-col tmx-teams">';
-  sideTeams += `<div class="tmx-colhead">团队<i>${teams.length}</i></div>`;
-  sideTeams += `<button class="tmx-row tpg-team ${!TM_TEAM?'on':''}" data-tm="">
-      <span class="tmx-av">全</span><span class="tmx-nm">全部团队</span>
-      <i>${(TM_ITEMS||[]).length}</i></button>`;
-  teams.forEach(([name, n])=>{
-    sideTeams += `<button class="tmx-row tpg-team ${TM_TEAM===name?'on':''}"
-        data-tm="${tmEsc(name)}" title="${tmEsc(name)}">
+  let sideTeams = '<nav class="tmx-col tmx-teams" aria-label="团队与频道">';
+  sideTeams += `<div class="tmx-colhead">团队与频道<i>${teams.length}</i></div>`;
+  sideTeams += `<button class="tmx-row tmx-team-link ${directory && !TM_TEAM?'on':''}" data-tm="">
+      <span class="tmx-av">${icon('i-teams','sm')}</span><span class="tmx-nm">全部频道</span>
+      <i>${TM_STATS.nChannels || '—'}</i></button>`;
+  teams.forEach(t=>{
+    const name = tmTeamLabel(t);
+    const active = TM_TEAM === t.key;
+    sideTeams += `<button class="tmx-row tmx-team-link ${TM_TEAM===t.key?'on':''}"
+        data-tm="${tmEsc(t.key)}" title="${tmEsc(t.error || name)}">
       <span class="tmx-av">${tmEsc((name||'?').slice(0,1))}</span>
-      <span class="tmx-nm">${tmEsc(name)}</span><i>${n}</i></button>`;
+      <span class="tmx-nm">${tmEsc(name)}</span>
+      <i>${t.channels?.length || (t.catalog === 'all' ? 0 : '—')}</i></button>`;
+    if(active && chans.length){
+      sideTeams += `<div class="tmx-channels-tree">
+        ${chans.map(c=>`<button class="tmx-row tmx-channel-link ${TM_CH===c.key?'on':''}" data-ch="${tmEsc(c.key)}"
+                  ${TM_CH===c.key?'aria-current="page"':''}
+                  title="${tmEsc(c.error || tmChannelLabel(c))}">
+          <span class="tmx-hash" aria-hidden="true">#</span>
+          <span class="tmx-nm">${tmEsc(tmChannelLabel(c))}</span>
+        </button>`).join('')}
+      </div>`;
+    }
   });
-  sideTeams += '</aside>';
-
-  /* ── 频道列（选了团队才出现，和 Teams 一致） ── */
-  let sideChans = '';
-  if(chans.length){
-    sideChans = '<aside class="tmx-col tmx-chans">';
-    sideChans += `<div class="tmx-colhead">频道<i>${chans.length}</i></div>`;
-    sideChans += `<button class="tmx-row tpg-ch ${!ch?'on':''}" data-ch="">
-        <span class="tmx-hash">#</span><span class="tmx-nm">全部频道</span>
-        <i>${(TM_ITEMS||[]).length}</i></button>`;
-    chans.forEach(([key, n])=>{
-      sideChans += `<button class="tmx-row tpg-ch ${ch===key?'on':''}"
-          data-ch="${tmEsc(key)}" title="${tmEsc(key)}">
-        <span class="tmx-hash">#</span><span class="tmx-nm">${tmEsc(tmChanShort(key))}</span>
-        <i>${n}</i></button>`;
-    });
-    sideChans += '</aside>';
-  }
+  sideTeams += '</nav>';
 
   /* ── 主内容 ── */
-  const curTeam = TM_TEAM || '全部团队';
-  const curChan = ch ? tmChanShort(ch) : '全部频道';
+  const curTeam = team ? tmTeamLabel(team) : '全部团队';
+  const curChan = channel ? tmChannelLabel(channel) : '全部频道';
+  const readingChannel = channel && TM_JOB?.team === team?.key && TM_JOB?.channel === channel.key;
+  const archiving = channel && TM_JOB?.deep && (!TM_JOB.channel || readingChannel);
+  const queuedChannel = channel && TM_JOB && TM_PENDING_CHANNEL_READ === tmScopeKey(team.key, channel.key) &&
+    (!tmHistoryComplete(channel) || tmRefreshDue(channel.checkedAt));
+  const channelLoading = archiving && !tmHistoryComplete(channel) ? '正在归档频道历史'
+    : readingChannel ? '正在读取频道帖子'
+    : queuedChannel ? '当前收取结束后将读取此频道'
+    : !TM_ITEMS_READY && tmItemsLoading() ? '正在读取本地归档' : '';
+  const scopeWarning = readingChannel || archiving ? '' : channel?.error || team?.error;
+  const scopeNote = scopeWarning
+    ? `${scopeWarning}${scoped.length ? '。正在显示上次读到的内容。' : ''}`
+    : archiving && !tmHistoryComplete(channel) ? '正在向前收取早期帖子，已归档内容可以继续查看。'
+    : channel && !tmHistoryComplete(channel) && scoped.length ? '以下是已归档帖子，完整历史仍待补齐。'
+    : channel?.stale ? '本次未更新此频道，正在查看本地归档。'
+    : channel?.empty && scoped.length ? '本次频道为空，以下为历史归档。'
+    : channel && tmHistoryComplete(channel) && scoped.length ? '已归档至 Teams 可见历史起点。'
+    : TM_STATS.unreadable ? '本地归档无法读取，可以重新收取。'
+    : TM_STATS.recovered ? '正在读取备份中的 Teams 归档。'
+    : directory && TM_STATS.catalogPartial && TM_STATS.nChannels ? '部分团队的完整频道清单仍待核对，已读到的频道列在下方。'
+    : !channel && !directory && teams.some(t => (t.channels || []).some(c => c.id && !tmHistoryComplete(c)))
+      ? '部分频道的历史仍待补齐，搜索范围为当前归档。'
+    : '';
+  const selectors = `<div class="tmx-selectors">
+      <label>团队 <select id="tmSelectTeam">
+        <option value="">全部团队</option>
+        ${teams.map(t=>`<option value="${tmEsc(t.key)}" ${TM_TEAM===t.key?'selected':''}>${tmEsc(tmTeamLabel(t))}</option>`).join('')}
+      </select></label>
+      <label>频道 <select id="tmSelectChannel" ${!team?'disabled':''}>
+        <option value="">查看团队频道</option>
+        ${chans.map(c=>`<option value="${tmEsc(c.key)}" ${TM_CH===c.key?'selected':''}>${tmEsc(tmChannelLabel(c))}</option>`).join('')}
+      </select></label>
+    </div>`;
   let h = `<div class="tmx-head">
     <div class="tmx-crumb">
-      <span class="tmx-tname">${tmEsc(curTeam)}</span>
-      <span class="tmx-sep">/</span>
-      <span class="tmx-cname">#${tmEsc(curChan)}</span>
-      <span class="tmx-cnt">${items.length} 条</span>
+      ${team ? `<button class="tmx-breadcrumb" id="tmBackAll">全部频道</button>
+        <span class="tmx-sep">/</span>` : ''}
+      ${channel ? `<button class="tmx-breadcrumb" id="tmBackTeam" title="${tmEsc(curTeam)}">${tmEsc(curTeam)}</button>
+        <span class="tmx-sep">/</span>` : ''}
+      <h2 class="tmx-view-title" tabindex="-1">${tmEsc(channel ? curChan : directory
+        ? (team ? curTeam : '全部频道')
+        : (TM_VIEW === 'files' ? '全部文件' : '搜索归档帖子'))}</h2>
     </div>
     <div class="tmx-acts">
-      <button class="tpg-btn primary" id="tpgFetch" title="遍历所有团队的所有频道，一次收全">
-        ${icon('i-download','sm')}<span>全部收一遍</span></button>
+      ${directory ? `<button class="tpg-btn primary" id="tpgCatalog">
+        ${icon('i-refresh','sm')}<span>更新频道目录</span></button>
+        <button class="tpg-btn" id="tmSearchPosts">${icon('i-search','sm')}<span>搜归档帖子</span></button>` : ''}
+      <button class="tpg-btn ${directory?'':'primary'}" id="tpgFetch" title="更新目录中各频道的近期帖子">
+        ${icon('i-download','sm')}<span>更新近期帖子</span></button>
       <button class="tpg-btn" id="tpgDeep"
-              title="补全历史：一直滚到每个频道最早的消息。第一次会很慢（可能一小时）">
-        ${icon('i-hourglass','sm')}<span>深度归档</span></button>
-      <button class="tpg-btn" id="tpgSync" title="只读当前打开的频道（快）">
-        ${icon('i-refresh','sm')}<span>同步</span></button>
+              title="${channel ? '向前收取所选频道的早期帖子' : '向前收取全部频道的早期帖子'}">
+        ${icon('i-hourglass','sm')}<span>${channel ? '补齐本频道历史' : '归档全部频道历史'}</span></button>
+      ${channel?.id ? `<button class="tpg-btn" id="tpgSync">
+        ${icon('i-refresh','sm')}<span>更新频道</span></button>` : ''}
       <button class="tpg-btn" id="tpgDL">
-        ${icon('i-folder','sm')}<span>取附件</span></button>
+        ${icon('i-folder','sm')}<span>下载 EC 名单</span></button>
     </div>
   </div>
-  <div class="tpg-status" id="tpgStatus">${TMP_STATUS || '还没同步过'}</div>${stale}`;
+  ${selectors}
+  <div class="tpg-status ${TMP_STATUS_OK?'on':''}" id="tpgStatus" role="status">${TMP_STATUS || '还未收取 Teams'}</div>
+  <div id="tmDownloadStatus" class="tpg-status" role="status"${TM_DOWNLOAD_NOTICE ? '' : ' hidden'}>${tmDownloadNoticeMarkup()}</div>
+  <div class="tmx-prog" id="tmProg" hidden><i></i></div>
+  ${scopeNote ? `<div class="tpg-stale tmx-notice">${tmEsc(scopeNote)}</div>` : ''}${directory ? '' : stale}`;
 
-  h += `<div class="tmx-tabs">
-    <button class="tmx-tab ${TM_VIEW!=='files'?'on':''}" data-view="posts">
-      ${icon('i-list','sm')}<span>帖子</span></button>
-    <button class="tmx-tab ${TM_VIEW==='files'?'on':''}" data-view="files">
-      ${icon('i-folder','sm')}<span>文件</span></button>
-  </div>`;
+  let shownTotal = items.length;
+  if(directory){
+    h += tmDirectory(teams, team);
+    shownTotal = 0;
+  }else if(roster){
+    h += tmChannelTabs(ecAvailable) + tmEcPanel(team.key, channel.key);
+    shownTotal = 0;
+  }else{
+    /*  当前筛选摘要：团队 / 频道 / 关键词 / 只看附件 / 排序，任一非默认就显示一条，
+        并给「清除筛选」——不然用户容易以为「数据没了」。 */
+    const filters = [];
+    if(team) filters.push('团队：' + curTeam);
+    if(channel) filters.push('频道：' + curChan);
+    if(kw) filters.push('关键词：' + kw);
+    if(TM_ONLY_ATT) filters.push('只看有附件');
+    if(TM_SORT !== 'date') filters.push('排序：' + ({replies:'回复多', atts:'附件多'}[TM_SORT] || TM_SORT));
+    if(filters.length){
+      h += `<div class="tmx-filters">
+        <span>${icon('i-search','sm')}${filters.map(tmEsc).join(' · ')}</span>
+        <button class="tmx-chip" id="tmClear">清除筛选</button>
+      </div>`;
+    }
 
-  h += `<div class="tpg-search">
-    <input id="tpgKw" type="text" placeholder="搜消息内容、人名、频道名、附件名"
-           value="${tmEsc(TM_PAGE_KEY)}">
-  </div>`;
+    h += tmChannelTabs(ecAvailable);
 
-  /* ── 文件分区：把所有附件拉平成清单（Teams 的「文件」页签）── */
-  if(TM_VIEW === 'files'){
-    const files = [];
-    items.forEach(it=>{
-      (it.attachments||[]).forEach(a=>{
-        files.push({u:a.url||'', n:a.name||'附件', t:it.team||'', c:it.channel||'',
-                    d:it.date||'', by:it.author||''});
+    /*  ── 频道信息条：这个范围里有多少东西 ──
+          Teams 的频道头部也会给出这类汇总，用来判断「这里有没有我要找的」。 */
+    const nAtt = items.reduce((n,it)=> n + ((it.attachments||[]).length), 0);
+    const nRep = items.reduce((n,it)=> n + ((it.replies||[]).length), 0);
+    const lastD = (items.map(it=>it.date||'').filter(Boolean).sort().pop()) || '';
+    h += `<div class="tmx-info">
+      <span>${icon('i-list','sm')}<b>${items.length}</b> 条帖子</span>
+      <span>${icon('i-folder','sm')}<b>${nAtt}</b> 个附件</span>
+      <span>${icon('i-teams','sm')}<b>${nRep}</b> 条回复</span>
+      ${lastD ? `<span class="tmx-last">最近 ${tmEsc(lastD)}</span>` : ''}
+      <button class="tmx-chip ${TM_ONLY_ATT?'on':''}" id="tmOnlyAtt"
+              title="只显示带附件的帖子">只看有附件</button>
+      <span class="tmx-sort">
+        <button class="tmx-chip ${TM_SORT==='date'?'on':''}" data-sort="date"
+                title="按日期，最新在前">最新</button>
+        <button class="tmx-chip ${TM_SORT==='replies'?'on':''}" data-sort="replies"
+                title="按回复数">回复多</button>
+        <button class="tmx-chip ${TM_SORT==='atts'?'on':''}" data-sort="atts"
+                title="按附件数">附件多</button>
+      </span>
+    </div>`;
+
+    h += `<div class="tpg-search">
+      <input id="tpgKw" type="text" placeholder="搜消息内容、人名、频道名、附件名"
+             value="${tmEsc(TM_PAGE_KEY)}">
+    </div>`;
+
+    /*  只看有附件：只筛帖子列表，文件分区本来就只列附件 */
+    if(TM_VIEW !== 'files' && TM_ONLY_ATT){
+      items = items.filter(it => (it.attachments || []).length);
+    }
+
+    /*  排序（0.7.0）：Teams 里频道默认按时间，这里额外给「回复多/附件多」两种视角，
+        用来快速找「讨论最多的那条」和「资料最全的那条」。 */
+    if(TM_SORT === 'replies'){
+      items = items.slice().sort((a,b)=>
+        ((b.replies||[]).length) - ((a.replies||[]).length));
+    }else if(TM_SORT === 'atts'){
+      items = items.slice().sort((a,b)=>
+        ((b.attachments||[]).length) - ((a.attachments||[]).length));
+    }
+
+    /* ── 文件分区：把所有附件拉平成清单（Teams 的「文件」页签）── */
+    if(!items.length && !TM_ITEMS_READY && tmItemsLoading()){
+      h += '<div class="tm-empty">正在读取本地帖子…</div>';
+    }else if(TM_VIEW === 'files'){
+      const uniqueFiles = new Map();
+      items.forEach(it=>{
+        (it.attachments||[]).forEach(a=>{
+          if(!a) return;
+          const file = {u:a.url||'', n:a.name||(typeof a === 'string' ? a : '附件'),
+                        t:it.team||'', c:it.channel||'', d:it.date||''};
+          const key = JSON.stringify([it.teamKey||'', it.channelKey||'', file.u||file.n]);
+          if(!uniqueFiles.has(key)) uniqueFiles.set(key, file);
+        });
       });
-    });
-    if(!files.length){
-      h += `<div class="tm-empty">这个范围里没有附件</div>`;
+      const files = [...uniqueFiles.values()];
+      shownTotal = files.length;
+      if(!files.length){
+        h += `<div class="tm-empty">${channelLoading || (kw ? '本地附件没有匹配结果' : '这个范围里没有已收取的附件')}</div>`;
+      }else{
+        h += `<div class="tmx-files">
+          <div class="tmx-frow tmx-fhead">
+            <span>文件名</span><span>来自</span><span>日期</span><span></span></div>`;
+        files.slice(0, TM_SHOWN).forEach(f=>{
+          h += `<div class="tmx-frow">
+            <span class="tmx-fname">
+              <i class="tm-fk tmf-${tmFileKind(f.n).k}">${tmFileKind(f.n).label}</i>
+              ${tmEsc(f.n)}</span>
+            <span class="tmx-fsrc" title="${tmEsc([f.t,f.c].filter(Boolean).join(' / '))}">${tmEsc([f.t,f.c].filter(Boolean).join(' / '))}</span>
+            <span class="tmx-fdate">${tmEsc((f.d||'').slice(0,10))}</span>
+            ${tmAttachmentButton({url:f.u,name:f.n}, true)}
+          </div>`;
+        });
+        h += `</div>`;
+      }
+    }
+    /* ── 帖子分区（原有卡片，保持不动）── */
+    else if(!items.length){
+      h += channelLoading ? `<div class="tm-empty"><b>${channelLoading}</b></div>`
+        : (kw || TM_ONLY_ATT)
+        ? `<div class="tm-empty">
+             <b>本地归档没有匹配结果</b>
+             <div class="tm-empty-sub">
+               ${kw ? `关键词「${tmEsc(kw)}」` : '只看有附件'}。可以尝试清除筛选或补收更早的消息。
+             </div>
+             ${team ? `<button class="es-btn" id="tmWiden">在全部团队中重新搜索</button>` : ''}
+           </div>`
+        : TM_SOURCE || scopeNote ? `<div class="tm-empty">
+             <b>${channel?.empty && tmHistoryComplete(channel) ? '此频道目前没有帖子' :
+                  scopeWarning || channel?.stale ? '此范围暂无可读的本地内容' :
+                  channel ? '尚未读到此频道的历史' : '此范围暂无已收取的帖子'}</b>
+           </div>` : `<div class="tm-empty">
+             <span class="oi">${icon('i-teams','xxl')}</span>
+             <b>还没有 Teams 数据</b>
+             <ol class="tm-steps">
+               <li>用「打开」进入 Teams，按网站提示登录</li>
+               <li>打开频道后会先归档此频道历史</li>
+               <li>已有归档可直接查看，也可更新近期帖子</li>
+             </ol>
+           </div>`;
     }else{
-      h += `<div class="tmx-files">
-        <div class="tmx-frow tmx-fhead">
-          <span>文件名</span><span>来自</span><span>日期</span><span></span></div>`;
-      files.forEach(f=>{
-        h += `<div class="tmx-frow">
-          <span class="tmx-fname">${icon('i-file','sm')}${tmEsc(f.n)}</span>
-          <span class="tmx-fsrc" title="${tmEsc((f.t?f.t+' / ':'')+f.c)}">${tmEsc(f.c || f.t || '')}</span>
-          <span class="tmx-fdate">${tmEsc((f.d||'').slice(0,10))}</span>
-          <button class="tmx-fdl tm-att" data-u="${tmEsc(f.u)}" data-n="${tmEsc(f.n)}"
-                  title="下载到「桌面/ManageBac 资料/Teams 附件」">${icon('i-download','sm')}</button>
-        </div>`;
+      /*  ★ 分批渲染 ★
+          深度归档之后可能有上万条；一次性塞进 DOM 会卡住界面。
+          这里只渲染前 TM_SHOWN 条，滚到底再追加。 */
+      const renderList = items.slice(0, TM_SHOWN);
+
+      /*  按日期分组（团队与频道已经在左右两栏里选过了） */
+      const byDate = {};
+      renderList.forEach(it=>{
+        const d = it.date || '（无日期）';
+        (byDate[d] = byDate[d] || []).push(it);
       });
-      h += `</div>`;
+      Object.keys(byDate).sort().reverse().forEach(d=>{
+        h += `<div class="tm-sec">${tmEsc(d)}
+          <span class="tm-n">${byDate[d].length}</span></div>`;
+        byDate[d].forEach((it, i)=>{
+          const isEc = it.kind === 'ec';
+          const isHw = it.kind === 'homework';
+          const txt = (it.text || '').slice(0, 1200);
+          const atts = it.attachments || [];
+          const hasFile = !!(it.file_text || '').trim();
+          const reps = it.replies || [];
+          const ini = tmEsc(((it.author||'').trim().slice(0,1)) || '·');
+
+          const gIdx = TM_LAST_ITEMS.push(it) - 1;
+          h += `<div class="tm-item" data-i="${gIdx}" data-tp="${tmEsc(it.team||'')}|${tmEsc(it.channel||'')}|${tmEsc(d)}|${i}">
+            <div class="tm-h">
+              <span class="tmx-av sm">${ini}</span>
+              ${!channel && (it.team || it.channel) ? `<span class="tmx-src" title="来源">${tmEsc([it.team,it.channel].filter(Boolean).join(' / '))}</span>` : ''}
+              <span class="tm-t">${tmHilite(it.title || '消息', kw)}</span>
+              <span class="tmx-by">${tmHilite(it.author||'', kw)}</span>
+              <span class="tm-d">${tmEsc((it.timeLabel||'').slice(0,18))}</span>
+            </div>
+            ${txt ? `<div class="tm-p">${tmHilite(txt, kw)}</div>` : ''}
+            ${tmReactions(it.reactions)}
+            ${reps.length ? `<div class="tm-reps">
+              ${reps.map((r, ri)=>`
+                <div class="tm-rep${ri >= 3 ? ' more' : ''}">
+                  <b>${tmHilite(r.author||'', kw)}</b>
+                  <span class="tm-rt">${tmEsc((r.time||'').slice(0,14))}</span>
+                  <div>${tmMentions(tmHilite((r.text||'').slice(0, 500), kw))}</div>
+                  ${tmReactions(r.reactions, true)}
+                </div>`).join('')}
+              ${reps.length > 3
+                ? `<button class="tm-rmore" data-more="1">展开全部 ${reps.length} 条回复</button>`
+                : ''}
+            </div>` : ''}
+            <div class="tm-m">
+              ${isEc ? '<span class="tm-tag ec">EC</span>' : ''}
+              ${isHw ? '<span class="tm-tag hw">作业</span>' : ''}
+              ${reps.length ? `<span class="tm-tag">${reps.length} 回复</span>` : ''}
+              ${atts.length ? `<span class="tm-tag att">附件 ${atts.length}</span>` : ''}
+              ${hasFile ? '<span class="tm-tag pdf">已读 PDF</span>' : ''}
+              <button class="tm-detail" data-detail="1"
+                      title="在右侧查看完整内容与全部回复">详情</button>
+            </div>
+            ${atts.length ? `<div class="tm-atts">${atts.map(a=>tmAttachmentButton(a)).join('')}
+            </div>` : ''}
+            ${hasFile ? `<div class="tm-file">
+              ${it.file_note ? `<span class="tm-note">${tmEsc(it.file_note)}</span>` : ''}
+              <div class="tm-filebody">${tmHilite(it.file_text.slice(0, 8000), kw)}</div>
+              ${it.file_text.length > 260
+                ? `<button class="tm-filemore" data-detail="1">看全文</button>` : ''}
+            </div>` : ''}
+          </div>`;
+        });
+      });
     }
   }
-  /* ── 帖子分区（原有卡片，保持不动）── */
-  else if(!items.length){
-    h += (kw || ch)
-      ? `<div class="tm-empty">没有匹配的内容</div>`
-      : `<div class="tm-empty">
-           <span class="oi">${icon('i-teams','xxl')}</span>
-           <b>还没收过</b><br>
-           先点「打开 Teams」登录一次，<br>
-           再点「全部收一遍」——它会把所有团队、所有频道都读下来。<br>
-           <span class="tpg-tip">之后消息都在这里看，不用再进 Teams 网页。</span>
-         </div>`;
-  }else{
-    /*  按日期分组（团队与频道已经在左右两栏里选过了） */
-    const byDate = {};
-    items.forEach(it=>{
-      const d = it.date || '未标注日期';
-      (byDate[d] = byDate[d] || []).push(it);
-    });
-    Object.keys(byDate).sort().reverse().forEach(d=>{
-      h += `<div class="tm-sec">${tmEsc(d)}
-        <span class="tm-n">${byDate[d].length}</span></div>`;
-      byDate[d].forEach((it, i)=>{
-        const isEc = it.kind === 'ec';
-        const isHw = it.kind === 'homework';
-        const txt = (it.text || '').slice(0, 1200);
-        const atts = it.attachments || [];
-        const hasFile = !!(it.file_text || '').trim();
-        const reps = it.replies || [];
-        const ini = tmEsc(((it.author||'').trim().slice(0,1)) || '·');
 
-        h += `<div class="tm-item" data-tp="${tmEsc(it.team||'')}|${tmEsc(it.channel||'')}|${tmEsc(d)}|${i}">
-          <div class="tm-h">
-            <span class="tmx-av sm">${ini}</span>
-            <span class="tm-t">${tmHilite(it.title || '消息', kw)}</span>
-            <span class="tmx-by">${tmHilite(it.author||'', kw)}</span>
-            <span class="tm-d">${tmEsc((it.timeLabel||'').slice(0,18))}</span>
-          </div>
-          ${txt ? `<div class="tm-p">${tmHilite(txt, kw)}</div>` : ''}
-          ${tmReactions(it.reactions)}
-          ${reps.length ? `<div class="tm-reps">
-            ${reps.slice(0, 3).map(r=>`
-              <div class="tm-rep">
-                <b>${tmHilite(r.author||'', kw)}</b>
-                <span class="tm-rt">${tmEsc((r.time||'').slice(0,14))}</span>
-                <div>${tmHilite((r.text||'').slice(0, 500), kw)}</div>
-                ${tmReactions(r.reactions, true)}
-              </div>`).join('')}
-            ${reps.length > 3 ? `<div class="tm-rmore">展开全部 ${reps.length} 条回复</div>` : ''}
-          </div>` : ''}
-          <div class="tm-m">
-            ${isEc ? '<span class="tm-tag ec">EC</span>' : ''}
-            ${isHw ? '<span class="tm-tag hw">作业</span>' : ''}
-            ${reps.length ? `<span class="tm-tag">${reps.length} 回复</span>` : ''}
-            ${atts.length ? `<span class="tm-tag att">附件 ${atts.length}</span>` : ''}
-            ${hasFile ? '<span class="tm-tag pdf">已读 PDF</span>' : ''}
-          </div>
-          ${atts.length ? `<div class="tm-atts">${atts.map(a=>
-            `<button class="tm-att" data-u="${tmEsc(a.url||'')}" data-n="${tmEsc(a.name||'')}"
-               title="点击下载到「桌面/ManageBac 资料/Teams 附件」">
-               ${icon('i-download','sm')}<span>${tmEsc((a.name||'附件').slice(0,72))}</span>
-             </button>`).join('')}</div>` : ''}
-          ${hasFile ? `<div class="tm-file">
-            ${it.file_note ? `<span class="tm-note">${tmEsc(it.file_note)}</span>` : ''}
-            ${tmHilite(it.file_text.slice(0, 8000), kw)}
-          </div>` : ''}
-        </div>`;
-      });
-    });
+  /*  ★ 记住滚动位置 ★
+      每次筛选/排序都会重建整块 DOM，如果不恢复，用户刚滚到一半的位置
+      会被弹回顶部 —— 这和 Teams 的手感差很远。 */
+  const prevTeams = box.querySelector('.tmx-teams');
+  const prevMain  = box.querySelector('.tmx-main');
+  const keep = {
+    teams: prevTeams ? prevTeams.scrollTop : 0,
+    main:  prevMain ? prevMain.scrollTop : 0,
+  };
+
+  if(shownTotal > TM_SHOWN){
+    h += `<div class="tm-more">
+      <button class="es-btn" id="tpgMore">加载更多（还有 ${shownTotal - TM_SHOWN} 项）</button>
+    </div>`;
   }
 
-  box.innerHTML = `<div class="tmx">${rail}${sideTeams}${sideChans}
-    <div class="tmx-main">${h}</div></div>`;
+  box.innerHTML = `<div class="tmx">${rail}${sideTeams}
+    <section class="tmx-main" aria-label="${directory ? '频道目录' : 'Teams 内容'}">${h}</section></div>`;
+  tmUpdateControls();
+
+  try{
+    const t2 = box.querySelector('.tmx-teams');
+    const m2 = box.querySelector('.tmx-main');
+    if(t2 && keep.teams) t2.scrollTop = keep.teams;
+    if(m2 && keep.main)  m2.scrollTop = keep.main;
+  }catch(e){}
 
   /* ── 绑定（与原实现保持一致） ── */
+  /*  详情按钮：捕获阶段拦，避免被卡片自己的 click 吞掉 */
+  if(!box.dataset.detailsBound){
+    box.dataset.detailsBound = '1';
+    box.addEventListener('click', e=>{
+      const b = e.target.closest && e.target.closest('.tm-detail');
+      if(!b) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const card = b.closest('.tm-item');
+      const it = card ? TM_LAST_ITEMS[Number(card.dataset.i)] : null;
+      if(it) tmOpenDetail(it, TM_PAGE_KEY.trim());
+    }, true);
+  }
+
+  box.querySelector('#tmDownloadStatus')?.addEventListener('click', tmDownloadAction);
+
   box.querySelectorAll('.tm-item').forEach(el=>{
     el.addEventListener('click', e=>{
       const att = e.target.closest && e.target.closest('.tm-att');
       if(att){ e.stopPropagation(); tmDownloadAtt(att); return; }
       if(e.target.tagName === 'MARK') return;
-      el.classList.toggle('open');
+      const open = el.classList.toggle('open');
+      const more = el.querySelector('.tm-rmore');
+      if(more){
+        more.textContent = open ? '收起回复' : `展开全部 ${el.querySelectorAll('.tm-rep').length} 条回复`;
+        more.setAttribute('aria-expanded', String(open));
+      }
     });
   });
 
   /*  文件分区里的下载按钮：不走 .tm-item 那条路径 */
   box.querySelectorAll('.tmx-fdl').forEach(el=>{
+    if(el.closest('#tmEcRoster')) return;
     el.addEventListener('click', e=>{
       e.stopPropagation();
       tmDownloadAtt(el);
     });
   });
 
-  box.querySelectorAll('.tpg-team').forEach(el=>{
+  box.querySelectorAll('.tmx-team-link').forEach(el=>{
     el.addEventListener('click', ()=>{
-      TM_TEAM = el.dataset.tm || '';
-      TM_CH = '';
+      TM_CHANNEL_KEYWORD = '';
+      tmSelectScope(el.dataset.tm || '');
+    });
+  });
+
+  box.querySelectorAll('.tmx-channel-link').forEach(el=>{
+    el.addEventListener('click', ()=>tmSelectScope(TM_TEAM, el.dataset.ch, TM_VIEW === 'files' ? 'files' : 'posts'));
+  });
+  box.querySelectorAll('.tmx-channel-card').forEach(el=>{
+    el.addEventListener('click', e=>{
+      tmSelectScope(el.dataset.tm, el.dataset.ch);
+      if(e.detail === 0) box.querySelector('.tmx-view-title')?.focus();
+    });
+  });
+  $('#tmSelectTeam')?.addEventListener('change', e=>tmSelectScope(e.target.value));
+  $('#tmSelectChannel')?.addEventListener('change', e=>tmSelectScope(TM_TEAM, e.target.value));
+
+  box.querySelectorAll('[data-sort]').forEach(el=>{
+    el.addEventListener('click', ()=>{
+      TM_SORT = el.getAttribute('data-sort') || 'date';
       tmRenderPage();
     });
   });
 
-  box.querySelectorAll('.tpg-ch').forEach(el=>{
-    el.addEventListener('click', ()=>{
-      TM_CH = el.dataset.ch || '';
+  const more = box.querySelector('#tpgMore');
+  const grow = ()=>{
+    if(TM_SHOWN >= shownTotal) return;
+    TM_SHOWN += TM_PAGE_SIZE;
+    tmRenderPage();
+  };
+  if(more) more.addEventListener('click', grow);
+
+  /*  滚到底自动追加（Teams 的无限滚动） */
+  const mainEl = box.querySelector('.tmx-main');
+  if(mainEl && !mainEl.dataset.scrollb){
+    mainEl.dataset.scrollb = '1';
+    mainEl.addEventListener('scroll', ()=>{
+      if(mainEl.scrollTop + mainEl.clientHeight < mainEl.scrollHeight - 120) return;
+      if(more) grow();
+    });
+  }
+
+  const clr = $('#tmClear');
+  if(clr){
+    clr.addEventListener('click', ()=>{
+      TM_TEAM = ''; TM_CH = ''; TM_PAGE_KEY = '';
+      TM_ONLY_ATT = false; TM_SORT = 'date';
+      TM_SHOWN = TM_PAGE_SIZE;
       tmRenderPage();
     });
-  });
+  }
+
+  const wd = $('#tmWiden');
+  if(wd){
+    wd.addEventListener('click', ()=>{
+      TM_TEAM = ''; TM_CH = '';
+      tmRenderPage();
+    });
+  }
+
+  const oa = $('#tmOnlyAtt');
+  if(oa){
+    oa.addEventListener('click', ()=>{
+      TM_ONLY_ATT = !TM_ONLY_ATT;
+      tmRenderPage();
+    });
+  }
 
   box.querySelectorAll('[data-view]').forEach(el=>{
     el.addEventListener('click', ()=>{
-      TM_VIEW = el.dataset.view === 'files' ? 'files' : 'posts';
+      TM_VIEW = el.dataset.view;
+      tmEnsureCache();
       tmRenderPage();
     });
   });
 
-  const kwi = $('#tpgKw');
-  if(kwi){
-    kwi.addEventListener('input', ()=>{
-      TM_PAGE_KEY = kwi.value;
-      const pos = kwi.selectionStart;
+  if(roster) tmEcBind(box.querySelector('#tmEcRoster'));
+  tmEcSyncView();
+
+  const catalogSearch = $('#tmCatalogSearch');
+  const search = catalogSearch || $('#tpgKw');
+  if(search){
+    const updateSearch = event=>{
+      if(event.isComposing) return;
+      if(catalogSearch) TM_CHANNEL_KEYWORD = search.value;
+      else TM_PAGE_KEY = search.value;
       clearTimeout(tmRenderPage._t);
       tmRenderPage._t = setTimeout(()=>{
-        tmRenderPage();
-        const k2 = $('#tpgKw');
-        if(k2){ k2.focus(); try{ k2.setSelectionRange(pos, pos); }catch(e){} }
+        if(search.isConnected) tmRenderSnapshot();
       }, 260);
+    };
+    search.addEventListener('input', updateSearch);
+    search.addEventListener('compositionstart', ()=>{ search.dataset.tmComposing = '1'; });
+    search.addEventListener('compositionend', event=>{
+      delete search.dataset.tmComposing;
+      updateSearch(event);
     });
   }
 
@@ -2941,221 +3940,291 @@ function tmRenderPage(){
     b.dataset.bound = '1';
     b.addEventListener('click', fn);
   };
+  bind('tmCatalogHome', ()=>{
+    TM_CHANNEL_KEYWORD = '';
+    tmSelectScope('');
+  });
+  bind('tmBackAll', ()=>tmSelectScope(''));
+  bind('tmBackTeam', ()=>tmSelectScope(TM_TEAM));
+  bind('tmAllFiles', ()=>tmSelectScope('', '', 'files'));
+  bind('tmSearchPosts', ()=>{
+    tmSelectScope(TM_TEAM, '', 'posts');
+    $('#tpgKw')?.focus();
+  });
   bind('tpgOpen', ()=> tmPageAction('open'));
-  bind('tpgFetch', ()=> tmFetchAll());
-  bind('tpgDeep', ()=> tmDeepArchive());
-  bind('tpgSync', ()=> tmPageAction('sync', 8));
+  bind('tpgCatalog', ()=> tmRun({catalog:true}));
+  bind('tpgFetch', ()=> tmRun());
+  bind('tpgDeep', ()=> tmRun({deep:true, team:TM_CH ? TM_TEAM : '', channel:TM_CH}));
+  bind('tpgSync', ()=> tmRun({deep:!tmHistoryComplete(channel), team:TM_TEAM, channel:TM_CH}));
   bind('tpgDL',   ()=> tmPageAction('dl'));
 }
 
-/* ════════════════════════════════════════════════════════════════
-   「全部收一遍」—— 遍历所有团队的所有频道
+/* 帖子、详情和文件页共用附件下载状态。 */
+const TM_DOWNLOADS = new Set();
+let TM_DOWNLOAD_NOTICE = null;
 
-   与「同步」的区别：
-     同步       = 只读当前在 Teams 里打开的那个频道
-     全部收一遍 = 自己进每个团队、收集频道 ID，再逐个频道取数
-                  （用的是频道深度链接，所以不需要你去点）
+function tmAttachmentKey(url, name){
+  return JSON.stringify([url, name]);
+}
 
-   17 个频道实测约 280 秒。放在后端线程里跑，前端每 2 秒问一次进度。
-   ════════════════════════════════════════════════════════════════ */
-/*  ════════════════════════════════════════════════════════════════
-   点附件即下载
+function tmAttachmentButton(attachment, compact=false){
+  const url = attachment.url || '';
+  const name = attachment.name || '附件';
+  const kind = tmFileKind(name);
+  const busy = TM_DOWNLOADS.has(tmAttachmentKey(url, name));
+  const label = url ? (busy ? '正在下载 ' : '下载 ') + name : name + ' 缺少下载链接';
+  return `<button type="button" class="tm-att${compact?' tmx-fdl':''}"
+                  data-u="${tmEsc(url)}" data-n="${tmEsc(name)}"
+                  title="${tmEsc(label)}" aria-label="${tmEsc(label)}"
+                  ${busy?'aria-busy="true"':''} ${!url || busy?'disabled':''}>
+    ${compact ? icon('i-download','sm') : `<i class="tm-fk tmf-${kind.k}">${kind.label}</i>
+      <span>${tmEsc(name)}</span>${url ? icon('i-download','sm') : ''}`}
+  </button>`;
+}
 
-   目标是「所有的『收』都在小组件里完成」——
-   看到附件就能拿到手，不用再去 Teams 里翻。
+function tmDownloadNoticeMarkup(){
+  if(!TM_DOWNLOAD_NOTICE) return '';
+  const {text, path, ok, loginUrl} = TM_DOWNLOAD_NOTICE;
+  return `<span title="${tmEsc(path || '')}">${tmEsc(text)}</span>
+    ${ok && window.pywebview?.api?.teams_open_attachment_folder
+      ? '<button class="tpg-btn" type="button" data-tm-open-download>打开下载文件夹</button>' : ''}
+    ${loginUrl && window.pywebview?.api?.teams_open_attachment_site
+      ? '<button class="tpg-btn" type="button" data-tm-attachment-login>在组件浏览器登录附件站点</button>' : ''}`;
+}
 
-   落到「桌面 / ManageBac 资料 / Teams 附件 / 原文件名」。
-   后端 download_one 会先带会话 Cookie 直连，
-   失败再退回浏览器内 fetch（SharePoint 常常只认后者）。
-   ════════════════════════════════════════════════════════════════ */
+function tmDownloadNotice(text, ok=false, path='', loginUrl=''){
+  TM_DOWNLOAD_NOTICE = {text, ok, path, loginUrl};
+  const notice = $('#tmDownloadStatus');
+  if(!notice) return;
+  notice.hidden = false;
+  notice.innerHTML = tmDownloadNoticeMarkup();
+}
+
+async function tmDownloadAction(event){
+  const login = event.target.closest('[data-tm-attachment-login]');
+  if(login && TM_DOWNLOAD_NOTICE?.loginUrl){
+    const notice = TM_DOWNLOAD_NOTICE;
+    login.disabled = true;
+    try{
+      const result = await window.pywebview.api.teams_open_attachment_site(notice.loginUrl);
+      if(!result?.ok) throw Error(result?.error || '打开附件站点失败');
+      if(TM_DOWNLOAD_NOTICE === notice) tmDownloadNotice('已在组件浏览器打开附件站点，请登录后再次点击下载');
+    }catch(e){
+      if(TM_DOWNLOAD_NOTICE === notice) tmDownloadNotice(e.message, false, '', notice.loginUrl);
+    }finally{
+      login.disabled = false;
+    }
+    return;
+  }
+  if(!event.target.closest('[data-tm-open-download]')) return;
+  try{
+    const result = await window.pywebview?.api?.teams_open_attachment_folder();
+    if(!result?.ok) throw Error(result?.error || '打开下载文件夹失败');
+  }catch(e){
+    tmDownloadNotice(e.message || '打开下载文件夹失败');
+  }
+}
+
+function tmSetAttachmentBusy(key, busy){
+  document.querySelectorAll('.tm-att[data-u]').forEach(button=>{
+    if(tmAttachmentKey(button.dataset.u, button.dataset.n) !== key) return;
+    button.disabled = busy;
+    button.setAttribute('aria-busy', String(busy));
+    const label = (busy ? '正在下载 ' : '下载 ') + button.dataset.n;
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  });
+}
+
 async function tmDownloadAtt(btn){
   const url = btn.dataset.u || '';
-  const name = btn.dataset.n || '';
-  if(!url){ tmPageStatus('这条附件没有可下载的链接', false); return; }
-  if(btn.dataset.busy) return;          /* 同一个按钮不重复点 */
-  btn.dataset.busy = '1';
-  const old = btn.innerHTML;
-  btn.innerHTML = '<span class="tm-att-run">下载中…</span>';
+  const name = btn.dataset.n || '附件';
+  if(!url) return;
+  const key = tmAttachmentKey(url, name);
+  if(TM_DOWNLOADS.has(key)) return;
+  TM_DOWNLOADS.add(key);
+  tmSetAttachmentBusy(key, true);
+  tmDownloadNotice(`正在下载「${name}」…`);
+  let loginUrl = '';
   try{
-    /*  ★ 变量名不能叫 r：api 面检查器会把「含 pywebview+api 的赋值目标」
-        当成 api 别名，文件里别处的 r.json() 就会被误判成后端方法。 */
+    watchDownload();
     const dlr = window.pywebview?.api?.teams_download
       ? await window.pywebview.api.teams_download(url, name)
       : {ok:false, error:'当前模式不支持'};
-    if(dlr && dlr.ok){
-      btn.innerHTML = `<span class="tm-att-ok">已下载 ${tmEsc(dlr.name || '')}</span>`;
-      tmPageStatus(`已下载：${dlr.path || ''}`, true);
-    }else{
-      btn.innerHTML = old;
-      tmPageStatus(`下载失败：${(dlr && dlr.error) || '未知原因'}`, false);
+    if(!dlr?.ok){
+      loginUrl = dlr?.login_url || '';
+      throw Error(dlr?.error || '未知原因');
     }
+    const saved = `已下载「${dlr.name || name}」`;
+    tmDownloadNotice(saved, true, dlr.path);
+    toast(saved, 'ok', dlr.folder);
   }catch(e){
-    btn.innerHTML = old;
-    tmPageStatus('下载失败：' + e, false);
+    const failed = `下载「${name}」失败${e.message ? ' · ' + e.message : ''}`;
+    tmDownloadNotice(failed, false, '', loginUrl);
+    toast(failed, 'err');
   }finally{
-    delete btn.dataset.busy;
+    TM_DOWNLOADS.delete(key);
+    tmSetAttachmentBusy(key, false);
   }
 }
 
-/*  ════════════════════════════════════════════════════════════════
-    深度归档 —— 补全历史消息
-
-    【为什么需要它】
-      「全部收一遍」是**增量**的：每个频道一滚到「整屏都是抓过的消息」
-      就停。日常很省时间，但它意味着本地只攒「程序运行时出现过的新消息」。
-      老消息永远不会进来 —— 于是搜索搜不到它们。
-
-      实测：101 大群里有一条 9 月的「征集林里鸭子…」，
-      搜「林里」搜不到 —— 不是搜索坏了，是它从没被抓过。
-
-    【代价】
-      每个频道滚到最早，第一次可能跑一小时。
-      抓完仍然 merge，只增不减；之后日常用「全部收一遍」就行。
-    ════════════════════════════════════════════════════════════════ */
-async function tmDeepArchive(){
-  if(tmDeepArchive._busy){
-    //  ★ 已经在归档 → 这次点击就是「停止」★
-    try{
-      await apiTmCrawlCancel();
-      tmPageStatus('正在停止…已抓到的消息会保留', true);
-    }catch(e){}
-    return;
-  }
-  if(!confirm(
-      '深度归档会把每个频道的消息一直滚到最早，补全历史。\n\n' +
-      '第一次可能要跑一小时左右，期间可以正常用电脑。\n' +
-      '抓完只增不减，不会丢数据。\n\n确定现在开始吗？')){
-    return;
-  }
-  tmDeepArchive._busy = true;
-
-  const btn = $('#tpgDeep');
-  const old = btn ? btn.innerHTML : '';
-  if(btn){
-    btn.classList.add('busy');
-    btn.innerHTML = icon('i-hourglass','sm') + '<span>归档中…点此停止</span>';
-    btn.title = '再点一次即可停止（已抓到的消息会保留）';
-  }
-  tmPageStatus('深度归档开始：将逐个频道滚到最早，请耐心等待…', true);
-
-  try{ await apiTeamsOpen(); }catch(e){}
-
-  let done = false;
-
-  /*  同 tmFetchAll：轮询要在阻塞调用之前挂上，否则全程无进度 */
-  clearInterval(TM_CRAWL_TIMER);
-  const t0 = Date.now();
-  TM_CRAWL_TIMER = setInterval(async ()=>{
-    if(done) return;
-    try{
-      const s = await apiTmCrawlStatus();
-      const el = Math.floor((Date.now() - t0) / 1000);
-      const spent = el >= 60 ? `${Math.floor(el/60)} 分 ${el%60} 秒`
-                             : `${el} 秒`;
-      const msg = (s && s.message) ? tmEsc(s.message) : '正在归档…';
-      tmPageStatus(`${msg}　<span class="tpg-elapsed">已用 ${spent}</span>`, true);
-      if(s && !s.running){ clearInterval(TM_CRAWL_TIMER); done = true; }
-    }catch(e){}
-  }, 2000);
-
-  const res = await apiTmCrawl(30, true);
-  clearInterval(TM_CRAWL_TIMER);
-  done = true;
-
-  if(btn){ btn.classList.remove('busy'); btn.innerHTML = old; }
-  tmDeepArchive._busy = false;
-
-  if(res && res.ok){
-    const nP = res.nPosts || 0;
-    const head = res.cancelled ? '深度归档已停止' : '深度归档完成';
-    tmPageStatus(
-      `${head}：${res.nTeams || 0} 个团队 · ${res.nChannels || 0} 个频道 · ` +
-      `<b>${nP}</b> 条消息（含历史）` +
-      (res.cancelled ? '　<span class="tpg-elapsed">已抓到的都已保存</span>' : ''),
-      true);
-    await tmLoad(true);
-  }else{
-    tmPageStatus(`深度归档失败：${(res && res.reason) || '未知原因'}`, false);
-  }
-}
-
-async function tmFetchAll(){
-  if(tmFetchAll._busy) return;
-  tmFetchAll._busy = true;
-
-  const btn = $('#tpgFetch');
-  const setBtn = (txt, spin)=>{
-    if(!btn) return;
-    btn.classList.toggle('busy', !!spin);
-    btn.innerHTML = icon(spin ? 'i-refresh' : 'i-download', 'sm') +
-                    `<span>${txt}</span>`;
-  };
-
-  setBtn('收集中…', true);
-  ['tpgOpen','tpgSync','tpgDL'].forEach(id=>{
-    const b = $('#'+id); if(b) b.disabled = true;
-  });
-  tmPageStatus('正在整理团队与频道…', true);
-
-  /*  先确保 Teams 窗口是开着的（没开的话后端会自己拉起来） */
-  try{ await apiTeamsOpen(); }catch(e){}
-
-  let done = false;
-
-  /*  ★★ 轮询必须在 await 之前挂上 ★★
-      apiTmCrawl 是**阻塞**调用（后端 join 抓取线程），
-      实测 17 个频道要 5~10 分钟。把 setInterval 写在它后面，
-      等于整个抓取过程一个进度都看不到 ——
-      状态栏一直停在「正在整理团队与频道…」，用户只会觉得「点了没反应」。
-      顺带显示已耗时，让人确定它没死。 */
-  clearInterval(TM_CRAWL_TIMER);
-  const t0 = Date.now();
-  TM_CRAWL_TIMER = setInterval(async ()=>{
-    if(done) return;
-    try{
-      const s = await apiTmCrawlStatus();
-      const el = Math.floor((Date.now() - t0) / 1000);
-      const spent = el >= 60 ? `${Math.floor(el/60)} 分 ${el%60} 秒`
-                             : `${el} 秒`;
-      const msg = (s && s.message) ? tmEsc(s.message) : '正在整理团队与频道…';
-      tmPageStatus(`${msg}　<span class="tpg-elapsed">已用 ${spent}</span>`, true);
-      if(s && !s.running){
-        clearInterval(TM_CRAWL_TIMER);
-        done = true;
-      }
-    }catch(e){}
-  }, 2000);
-
-  const res = await apiTmCrawl(10);
-  clearInterval(TM_CRAWL_TIMER);
-  done = true;
-
-  setBtn('全部收一遍', false);
-  ['tpgOpen','tpgSync','tpgDL'].forEach(id=>{
-    const b = $('#'+id); if(b) b.disabled = false;
-  });
-  tmFetchAll._busy = false;
-
-  if(res && res.ok){
-    const nP = res.nPosts || 0;
-    const nR = res.nReplies || 0;
-    const nT = res.nTeams || 0;
-    const nC = res.nChannels || 0;
-    tmPageStatus(
-      `收好了 —— <b>${nT}</b> 个团队 · <b>${nC}</b> 个频道 · ` +
-      `<b>${nP}</b> 条消息 · <b>${nR}</b> 条回复` +
-      (res.partial ? '（到时间上限，下次接着收）' : ''), true);
-    await tmLoad(true);
-  }else{
-    tmPageStatus('没收成：' + tmEsc((res && res.reason) || '未知原因'));
-  }
-}
-
-/* 整页状态栏（与弹窗的状态分开存，互不覆盖） */
 let TMP_STATUS = '';
+let TMP_STATUS_OK = false;
+
+function tmUpdateControls(){
+  const box = $('#page-tm');
+  if(!box) return;
+  const job = TM_JOB;
+  const busy = Boolean(job || tmPageAction._busy);
+  for(const id of ['tpgOpen','tpgCatalog','tpgFetch','tpgDeep','tpgSync','tpgDL']){
+    const button = box.querySelector('#' + id);
+    if(button) button.disabled = busy;
+  }
+  const progress = box.querySelector('#tmProg');
+  if(progress){
+    progress.hidden = !job;
+    progress.classList.toggle('on', Boolean(job));
+  }
+  let stop = box.querySelector('#tmStop');
+  if(!job){
+    stop?.remove();
+    return;
+  }
+  if(!stop){
+    stop = document.createElement('button');
+    stop.type = 'button';
+    stop.className = 'tpg-btn';
+    stop.id = 'tmStop';
+    stop.textContent = '停止收取';
+    stop.addEventListener('click', tmStop);
+    box.querySelector('.tmx-acts')?.append(stop);
+  }
+  stop.disabled = job.stopping;
+}
+
+async function tmStop(){
+  if(!TM_JOB || TM_JOB.stopping) return;
+  const job = TM_JOB;
+  job.stopping = true;
+  TM_PENDING_CHANNEL_READ = '';
+  TM_AUTO_UPDATE_STARTED = true;
+  tmUpdateControls();
+  if(job.cancelRetry){
+    job.cancelRetry();
+    return;
+  }
+  try{
+    const response = await apiTmCrawlCancel();
+    if(!response?.ok) throw Error(response?.error || '没有收到停止回执');
+    if(TM_JOB === job) tmPageStatus('正在停止并保存已读到的内容…', true);
+  }catch(e){
+    if(TM_JOB === job){
+      job.stopping = false;
+      tmUpdateControls();
+      tmPageStatus(tmEsc(e.message || e), false);
+    }
+  }
+}
+
+async function tmRun({deep = false, team = '', channel = '', catalog = false} = {}){
+  if(TM_JOB || tmPageAction._busy) return;
+  if(catalog) TM_AUTO_CATALOG_STARTED = true;
+  if(!catalog && !channel) TM_AUTO_UPDATE_STARTED = true;
+  if(channel && TM_PENDING_CHANNEL_READ === tmScopeKey(team, channel)) TM_PENDING_CHANNEL_READ = '';
+  TM_AUTH_RETRY = null;
+  TM_AUTH_RESUME = null;
+  const label = catalog ? '频道目录更新' : deep ? (channel ? '频道历史归档' : '全部频道历史归档')
+    : channel ? '频道更新' : 'Teams 近期帖子更新';
+  const job = {stopping:false, team, channel, catalog, deep};
+  TM_JOB = job;
+  tmPageStatus(label + '正在连接…', true);
+  tmRefreshPageView();
+  let polling = false;
+  let updated = false;
+  const started = performance.now();
+  const phases = {connect:'连接 Teams', catalog:'读取频道目录', posts:'收取帖子', save:'保存本地归档'};
+  const timer = setInterval(async ()=>{
+    if(polling || job.stopping) return;
+    polling = true;
+    try{
+      const state = await apiTmCrawlStatus();
+      if(TM_JOB !== job || job.stopping || !state?.running) return;
+      const phase = phases[state.phase];
+      const message = state.message || phase || label;
+      const text = phase && !message.includes(phase) ? phase + ' · ' + message : message;
+      const remaining = Number.isFinite(state.remainingSeconds) && state.remainingSeconds > 0
+        ? ' · 本阶段剩余约 ' + Math.ceil(state.remainingSeconds) + ' 秒' : '';
+      const seconds = Math.floor((performance.now() - started) / 1000);
+      tmPageStatus(tmEsc(text) + ' · 已用 ' + seconds + ' 秒' + remaining, true);
+      if(!tmSnapshotLoading()){
+        const includeItems = tmItemsVisible();
+        const applied = includeItems ? TM_ITEMS_ARCHIVE_REVISION : TM_ARCHIVE_REVISION;
+        const catalogChanged = Number.isSafeInteger(state.catalogRevision) && state.catalogRevision > TM_CATALOG_REVISION;
+        const archiveChanged = Number.isSafeInteger(state.archiveRevision) && state.archiveRevision > applied;
+        if(archiveChanged) void tmLoad(true, includeItems);
+        else if(catalogChanged) void tmLoad(true, false);
+      }
+    }catch(e){
+      if(TM_JOB === job && !job.stopping) tmPageStatus('暂时读不到进度，仍在等待本次收取结果。', false);
+    }finally{
+      polling = false;
+    }
+  }, 1000);
+  try{
+    const crawl = ()=>apiTmCrawl(deep ? 30 : 10, deep, team, channel, catalog);
+    let result = await crawl();
+    if(result?.retryable_connect === true && !result.need_login && !result.cancelled){
+      if(!job.stopping){
+        tmPageStatus(label + '仍在等待 Teams 启动，稍后自动重试一次。本地归档仍可查看。', true);
+        await new Promise(resolve=>{
+          const retry = setTimeout(resolve, 1800);
+          job.cancelRetry = ()=>{
+            clearTimeout(retry);
+            resolve();
+          };
+        });
+        job.cancelRetry = null;
+      }
+      result = job.stopping ? {ok:true, cancelled:true} : await crawl();
+    }
+    if(result?.need_login) TM_AUTH_RETRY = {team, channel, catalog, deep};
+    if(!result?.ok) throw Error(result?.reason || '未收到收取结果');
+    updated = true;
+    const count = Number(result.nPosts || 0);
+    const channelCount = Number(result.nChannels || 0);
+    const message = result.cancelled ? label + '已停止，已保留可用内容'
+      : catalog ? (channelCount ? `已读到 ${channelCount} 个频道${result.catalogPartial ? ' · 完整清单待核对' : ''}`
+        : '暂未读到可用频道')
+      : result.partial || (deep && channel && result.historyComplete !== true)
+        ? label + '暂未读齐 · 本轮读取范围内已归档 ' + count + ' 条帖子'
+      : deep ? label + '已读到可见历史起点 · 本轮读取范围内有 ' + count + ' 条帖子'
+      : label + '完成 · 本轮读取范围内有 ' + count + ' 条帖子（含历史）';
+    tmPageStatus(message + (result.need_login && result.reason ? ' · ' + tmEsc(result.reason) : ''), true);
+  }catch(e){
+    tmPageStatus(label + '未完成：' + tmEsc(e.message || e), false);
+  }finally{
+    clearInterval(timer);
+    TM_JOB = null;
+    tmRefreshPageView();
+    if(updated){
+      if(!catalog) TM_ITEMS_READY = false;
+      const includeItems = !catalog && tmItemsVisible();
+      await tmLoad(true, includeItems);
+    }
+    tmReadOnDemand();
+  }
+}
+
+function tmResumeAfterLogin(){
+  if(curTab !== 4 || !TM_AUTH_RESUME || TM_JOB || tmPageAction._busy) return;
+  const resume = TM_AUTH_RESUME;
+  TM_AUTH_RESUME = null;
+  void tmRun(resume);
+}
 
 function tmPageStatus(html, ok){
   TMP_STATUS = html;
+  TMP_STATUS_OK = !!ok;
   const el = $('#tpgStatus');
   if(el){
     el.innerHTML = html;
@@ -3163,82 +4232,42 @@ function tmPageStatus(html, ok){
   }
 }
 
-/* 整页上的四个动作（复用弹窗那套 API） */
-async function tmPageAction(what, rounds){
-  if(tmPageAction._busy) return;
-  const btns = ['tpgOpen','tpgFetch','tpgSync','tpgDL'].map(id=>$('#'+id));
-  const disable = (v) => btns.forEach(b=>{ if(b) b.disabled = v; });
-
-  if(what === 'open'){
-    tmPageStatus('正在打开 Teams 窗口…');
-    disable(true);
-    try{
-      const r = await apiTeamsOpen();
-      tmPageStatus(r && r.ok
-        ? '窗口已打开。在里面登录并点开一个会话，然后回来点「同步」。'
-        : '打开失败：' + ((r && r.error) || '未知原因'));
-    }catch(e){ tmPageStatus('打开失败：' + e); }
-    finally{ disable(false); }
-    return;
-  }
-
-  if(what === 'dl'){
-    tmPageStatus('正在下载附件并读取 PDF…');
-    disable(true);
-    try{
-      const r = await apiTeamsDownload();
-      if(r && r.ok){
-        tmPageStatus(`已下载 <b>${r.downloaded}</b> / ${r.total} 个附件 · `
-          + `读到文字 <b>${r.text_extracted}</b> 份`, true);
-        toast('附件处理完成', 'ok', '');
-      }else{
-        tmPageStatus('未完成：' + ((r && r.reason) || '未知原因'));
-      }
-      await tmLoad(true);
-    }catch(e){ tmPageStatus('出错：' + e); }
-    finally{ disable(false); }
-    return;
-  }
-
-  /* 同步 */
+async function tmPageAction(what){
+  if(TM_JOB || tmPageAction._busy) return;
   tmPageAction._busy = true;
-  disable(true);
-  tmPageStatus(rounds > 10
-    ? '正在往更深处翻并读取……可能要一两分钟'
-    : '正在往回翻并读取页面……大约 15~40 秒');
-
+  tmUpdateControls();
   try{
-    const r = await apiTeamsSync(rounds);
-    if(r && r.ok){
-      const roundsTxt = r.scroll_rounds
-        ? ` · 往回翻 <b>${r.scroll_rounds}</b> 轮`
-          + (r.scroll_grew ? `（<b>${r.scroll_grew}</b> 轮有新内容）`
-                           : '（没有更早的）')
-        : '';
-      tmPageStatus(
-        `读了 <b>${r.scanned||0}</b> 条 · `
-        + `EC <b>${r.ec||0}</b> · 其他 <b>${r.posts||0}</b> · `
-        + `附件 <b>${r.attachments||0}</b>` + roundsTxt
-        + (r.at_top ? ' · <b>已到最早</b>' : ''), true);
-      toast('Teams 同步完成', 'ok', '');
-    }else{
-      const why = (r && r.reason) || '未知原因';
-      tmPageStatus('未完成：' + why);
-      /*  busy = 互斥闸提示「另一个 Teams 操作在跑」，不是出错 */
-      if(!(r && r.busy)) toast('同步未完成', 'err', '');
+    if(what === 'open'){
+      tmPageStatus('正在打开 Teams…', true);
+      const result = await apiTeamsOpen();
+      if(!result?.ok) throw Error(result?.error || '无法打开 Teams 浏览器');
+      TM_AUTH_RESUME = TM_AUTH_RETRY;
+      tmPageStatus(TM_AUTH_RESUME
+        ? '已打开 Teams。完成登录后返回此处，会继续读取。'
+        : '已打开 Teams。可在浏览器中查看频道或完成登录。', true);
+      return;
     }
+    tmPageStatus('正在下载 EC 名单并读取 PDF…', true);
+    const result = await apiTeamsDownload();
+    if(!result?.ok) throw Error(result?.reason || result?.note || 'EC 名单下载未完成');
+    const count = Number(result.downloaded || 0);
+    const extracted = Number(result.text_extracted ?? result.extracted ?? 0);
+    tmPageStatus(`已下载 ${count} 个附件 · 读到文字 ${extracted} 份` +
+      (result.note ? ' · ' + tmEsc(result.note) : ''), count > 0);
     await tmLoad(true);
   }catch(e){
-    tmPageStatus('出错：' + e);
+    tmPageStatus(tmEsc(e.message || e), false);
   }finally{
     tmPageAction._busy = false;
-    disable(false);
+    tmUpdateControls();
   }
 }
 
 function openTeams(){
   const host = $('#teampanel');
-  if(host) host.classList.add('open');  tmLoad();
+  if(host) host.classList.add('open');
+  if(TM_ITEMS_READY) tmRender();
+  tmEnsureCache();
 }
 
 function closeTeams(){
@@ -4170,21 +5199,34 @@ function completeSchedule(lessons, periods){
 }
 
 
-function schedulePage(){
+let scheduleRenderedDay = '';
+let scheduleRetryBusy = false;
+
+function scheduleIssue(sch){
+  return sch.error === '接口 HTTP 0' ? '暂时无法连接课表服务' : sch.error || '';
+}
+
+function scheduleStatusKey(){
+  const sch = DATA.schedule || {};
+  return [sch.ready, sch.updated, sch.stale, sch.error_kind, sch.error];
+}
+
+function scheduleRetryButton(compact = false){
+  return `<button class="${compact ? 'clbtn' : 'es-btn'}" id="schRetry" type="button" ${scheduleRetryBusy ? 'disabled' : ''}>
+    ${icon('i-refresh','sm')}${scheduleRetryBusy ? '正在刷新课表…' : '立即重试课表'}</button>`;
+}
+
+function schedulePage(now = Date.now()){
   const sch = DATA.schedule || {};
   const lessons = sch.lessons || [];
+  const issue = scheduleIssue(sch);
 
   if(!sch.ready){
     return `<div class="emptystate">
       <div class="es-ic">${icon('i-cal','xxl')}</div>
-      <div class="es-tt">课表正在准备</div>
-      <div class="es-ds">${esc(sch.error || '正在自动登录课表系统……')}</div>
-      <button class="es-btn" data-relogin="1">
-        ${icon('i-refresh','sm')}立即恢复登录</button>
-      <div class="es-note">
-        程序会自动尝试登录；如果不行，点上面按钮会弹出登录窗口，<br>
-        你只需点一下「登录」即可。
-      </div>
+      <div class="es-tt">${issue ? '课表暂时无法更新' : '课表正在准备'}</div>
+      <div class="es-ds" id="schErr" role="status">${esc(issue || '正在等待课表数据…')}</div>
+      ${scheduleRetryButton()}
     </div>`;
   }
 
@@ -4194,17 +5236,24 @@ function schedulePage(){
   const byDay = completeSchedule(lessons, sch.periods || []);
   const days = Object.keys(byDay).sort();
 
-  const todayISO_ = todayISO();
+  const todayISO_ = todayISO(now);
+  scheduleRenderedDay = todayISO_;
   const today = byDay[todayISO_] || [];
 
+  const cached = sch.stale ? `<div class="cbox sch-cache-status">
+    <div role="status"><strong>正在显示上次保存的课表</strong>
+      ${sch.updated ? `<div class="sch-cache-detail">更新于 ${esc(sch.updated)}</div>` : ''}
+      ${issue ? `<div class="sch-cache-detail">${esc(issue)}</div>` : ''}
+    </div>${scheduleRetryButton(true)}
+  </div>` : '';
   let h = '';
 
   /* ── 下一节课（跨天查找：今天上完就显示下次课） ── */
-  const nx = findNextLesson(lessons);
+  const nx = findNextLesson(lessons, now);
   if(nx){
     const l = nx.lesson;
     const running = nx.running;
-    const tmin = minsUntil(l.end);
+    const tmin = minsUntil(l.end, now);
     const hint = dayHint(l.day);
     /* 起止时间：非今天的课补上日期，避免误以为在今天 */
     const timeTxt = `${hint ? hint + ' ' : ''}${hm(l.start)}${l.end?'–'+hm(l.end):''}`;
@@ -4261,8 +5310,8 @@ function schedulePage(){
   /* 今日课程 */
   h += section('sch-today', `${icon('i-pin','sm inl')}今日课程`,
     `<span class="cnt">${today.length}</span>`,
-    today.length ? `<div class="vlist">${today.map(l=>lessonCard(l)).join('')}</div>`
-                 : '<div class="empty">今天没有课</div>');
+    today.length ? `<div class="vlist">${today.map(l=>lessonCard(l, now)).join('')}</div>`
+                 : `<div class="empty">${sch.stale ? '缓存中没有今日课程' : '今天没有课'}</div>`);
 
   /* 明天课程 */
   const tmr = (()=>{ const d=new Date(); d.setDate(d.getDate()+1);
@@ -4270,8 +5319,8 @@ function schedulePage(){
   const tmrList = byDay[tmr] || [];
   h += section('sch-tmr', `${icon('i-sunrise','sm inl')}明日课程`,
     `<span class="cnt">${tmrList.length}</span>`,
-    tmrList.length ? `<div class="vlist">${tmrList.map(l=>lessonCard(l)).join('')}</div>`
-                   : '<div class="empty">明天没有课</div>');
+    tmrList.length ? `<div class="vlist">${tmrList.map(l=>lessonCard(l, now)).join('')}</div>`
+                   : `<div class="empty">${sch.stale ? '缓存中没有明日课程' : '明天没有课'}</div>`);
 
   /* 后续几天 */
   const rest = days.filter(d=>d>tmr);
@@ -4281,7 +5330,7 @@ function schedulePage(){
       rest.map(d=>`<div style="margin-bottom:9px">
         <div style="font-size:11px;color:var(--muted);margin:0 0 6px 3px;font-weight:600">
           ${esc(d)}</div>
-        <div class="vlist">${(byDay[d]||[]).map(l=>lessonCard(l)).join('')}</div>
+        <div class="vlist">${(byDay[d]||[]).map(l=>lessonCard(l, now)).join('')}</div>
       </div>`).join(''));
   }
 
@@ -4299,7 +5348,7 @@ function schedulePage(){
     }
   }catch(e){}
 
-  return h + `<div style="height:14px"></div>`;
+  return cached + h + `<div style="height:14px"></div>`;
 }
 
 /* ══════════ Tab 切换（带动效） ══════════ */
@@ -4331,6 +5380,7 @@ function switchTab(i, animate){
   if(i === 2){
     renderGpaPage();
   }
+  if(i === 1) tickCountdown();
 
   /*  进入「资料」栏 → 实时刷新当前目录（保证看到最新内容） */
   if(i === 3){
@@ -4342,14 +5392,14 @@ function switchTab(i, animate){
     }
   }
 
-  /*  进入「Teams」栏 → 渲染并刷新一次
-      （数据可能刚收过，或是首次进来还没有） */
+  /* 首次只读频道目录。切回 Teams 时复用现有视图。 */
   if(i === 4){
-    tmRenderPage();      /* ★ 函数名是 tmRenderPage —— 早先写的
-                            renderTeamsPage 从来没定义过，
-                            导致切到 Teams 页什么都不渲染 */
-    tmLoad();
+    tmEnsureCache();
+    if(TM_VIEW_DIRTY || !$('#page-tm .tmx')) tmRenderSnapshot();
+    tmResumeAfterLogin();
+    tmReadOnDemand();
   }
+  tmEcSyncView();
 }
 
 /* ══════════ 下载 ══════════ */
@@ -4372,13 +5422,15 @@ function apiDownloadFiles(cid, name){
       .then(d=>{ showDownloadResult(d, name); return d; });
 }
 /* 单个附件直链下载（任务详情面板用） */
-function apiDownloadFile(url, filename, subdir){
+function apiDownloadFile(url, filename, title, tid){
   watchDownload();
   if(window.pywebview?.api?.download_file)
-    return window.pywebview.api.download_file(url, filename, subdir || '');
+    return window.pywebview.api.download_file(url, filename, title, tid);
   if(isWebMode())
     return fetch('/api/download_file?url=' + encodeURIComponent(url)
-      + '&name=' + encodeURIComponent(filename))
+      + '&name=' + encodeURIComponent(filename)
+      + '&subdir=' + encodeURIComponent(title)
+      + '&tid=' + encodeURIComponent(tid))
       .then(r=>r.json()).then(d=>{ showDownloadResult(d, filename); return d; });
   return Promise.resolve({ok:false});
 }
@@ -4962,8 +6014,8 @@ function dataRender(st){
         导出一个 JSON 文件到<b>桌面</b>，包含上面这些数据。
       </p>
       <p class="dnote dwarn">
-        ${icon('i-shield','sm')} 备份里<b>不包含</b>账号密码、Cookie
-        或登录凭据 —— 发给人也安全。
+        ${icon('i-shield','sm')} 备份包含成绩、晚报和完成标记等个人学习资料。
+        账号密码和登录凭据保留在本机。
       </p>
       <button class="dbtn primary" id="doExport">
         ${icon('i-export','sm')}导出到桌面</button>
@@ -5312,57 +6364,72 @@ function sourceBadge(){
     >${icon('i-zap','sm')}${esc(txt)}</span>`;
 }
 
-function scheduleEmptyState(){
-  const sch = DATA.schedule || {};
-  return `<div class="emptystate">
-    <div class="es-ic">${icon('i-cal','xxl')}</div>
-    <div class="es-tt">课表正在准备</div>
-    <div class="es-ds">${esc(sch.error || '正在自动登录课表系统……')}</div>
-    <button class="es-btn" data-relogin="1">
-      ${icon('i-refresh','sm')}立即恢复登录</button>
-    <div class="es-note">
-      程序会自动尝试；如果不行，点上面按钮会弹出登录窗口，<br>
-      你只需点一下「登录」即可。
-    </div>
-  </div>`;
+function bindSchRetry(root){
+  const b = (root || document).querySelector('#schRetry');
+  if(!b || b.dataset.b) return;
+  b.dataset.b = '1';
+  b.addEventListener('click', async e=>{
+    e.stopPropagation();
+    if(scheduleRetryBusy) return;
+    scheduleRetryBusy = true;
+    scheduleDirty = true;
+    render();
+    try{
+      const result = await window.pywebview?.api?.schedule_relogin?.();
+      if(result?.schedule) DATA.schedule = result.schedule;
+      if(result?.ok) toast('课表已更新', 'ok');
+      else toast(result?.message || '课表暂时无法更新', 'err');
+    }catch(_){
+      toast('课表刷新未完成，请重试', 'err');
+    }finally{
+      scheduleRetryBusy = false;
+      scheduleDirty = true;
+      render();
+    }
+  });
 }
 
 /* ══════════ 每秒轻量更新倒计时 ══════════
    render() 里有签名判断（数据没变就不重建 DOM），
    所以倒计时不能靠 render 刷新 —— 这里单独每秒更新那个数字，
    既保证「几秒内实时」，又不会打断滚动/折叠。 */
-let lastCdText = '';
 function tickCountdown(){
-  const el = document.querySelector('#page-sch .cdval');
-  if(!el) return;
-  /*  课表页不可见时跳过（省 CPU）。
-      ⚠ 判定用 curTab 而不是 offsetParent —— 页面是并排横移的，
-      `.page.off` 只改 opacity/scale，offsetParent 永远不为 null，
-      用它会白算一遍（之前的判断从来没生效过）。 */
-  if(curTab !== 1) return;
-  if(!DATA) return;
+  if(curTab !== 1 || !DATA?.schedule?.ready) return;
+  const now = Date.now();
+  const page = $('#page-sch');
+  if(!page) return;
+  const rows = [...page.querySelectorAll('[data-lesson-phase]')].map(row =>
+    [row, lessonStatus(row.dataset, now)]);
+  if(scheduleRenderedDay !== todayISO(now) ||
+      rows.some(([row, timing]) => row.dataset.lessonPhase !== timing.phase)){
+    scheduleDirty = true;
+    render();
+    return;
+  }
 
-  const lessons = (DATA.schedule||{}).lessons || [];
-  const nx = findNextLesson(lessons);
-  if(!nx) return;
+  for(const [row, {phase, mins}] of rows){
+    if(phase !== 'soon') continue;
+    const badge = row.querySelector('.sb');
+    const text = countdownText(mins);
+    if(badge && badge.textContent !== text) badge.textContent = text;
+  }
 
+  const el = page.querySelector('.cdval');
+  const nx = findNextLesson(DATA.schedule.lessons || [], now);
+  if(!el || !nx) return;
   const l = nx.lesson;
-  const tmin = minsUntil(l.end);
+  const tmin = minsUntil(l.end, now);
   const txt = nx.running
     ? (tmin!=null && tmin>0 ? `${countdownText(tmin)}下课` : '进行中')
     : whenText(l, nx.mins);
 
-  if(txt !== lastCdText){
-    lastCdText = txt;
+  if(txt !== el.textContent){
     el.textContent = txt;
     el.classList.remove('cdtick');
     void el.offsetWidth;                  /* 触发重排以重播动画 */
     el.classList.add('cdtick');
   }
 
-  /* 上课开始/结束 → 需要完整重绘（颜色、标题、徽章都会变） */
-  const title = el.closest('.cbox')?.querySelector('.ct')?.textContent || '';
-  if(nx.running !== title.includes('正在上课')) scheduleDirty = true;
 }
 
 /* ══════════ 主渲染 ══════════ */
@@ -5460,13 +6527,18 @@ function render(){
         无脑重设会让按钮的 hover/active 状态被反复打断。 */
   const dot = $('#live');
   if(dot){
-    const dtxt = DATA.auto_refresh ? (cd>0?fmtCountdown(cd):'') : '||';
+    /*  ★ 以前倒计时为 0 或暂停时这里是空字符串，
+        界面上就只剩一个绿点，鬼知道它是什么。
+        现在永远有文字：⟳ 倒计时 / ⏸ 暂停。 */
+    const dtxt = DATA.auto_refresh
+      ? (cd > 0 ? '⟳ ' + fmtCountdown(cd) : '⟳ …')
+      : '⏸ 暂停';
     const dcls = 'ibtn' + (DATA.auto_refresh ? ' on':'');
     if(dot.textContent !== dtxt) dot.textContent = dtxt;
     if(dot.className !== dcls) dot.className = dcls;
     dot.title = DATA.auto_refresh
-      ? `每 ${(DATA.interval_text || '5 分钟')}自动刷新，还剩 ${fmtCountdown(cd)}`
-      : '自动刷新已暂停';
+      ? `自动刷新：每 ${(DATA.interval_text || '5 分钟')}一次，还剩 ${fmtCountdown(cd)}（点一下立即刷新）`
+      : '自动刷新已暂停（在设置里开启）';
   }
   /*  自动刷新开关状态 —— 0.5.1 起开关本体在设置面板（opAuto），
       标题栏只留 #live 倒计时。老 id 留着兜底，拿不到就跳过。 */
@@ -5490,16 +6562,15 @@ function render(){
          无条件重建会让里面的入场动画每秒重播（看起来像在闪）。 */
     const eSig = JSON.stringify([
       DATA.status, DATA.message, DATA.login_error,
-      DATA.schedule && DATA.schedule.ready,
-      DATA.schedule && DATA.schedule.error,
+      scheduleStatusKey(),
       HAS_CREDENTIALS,
     ]);
-    if(eSig !== lastEmptySig){
+    if(eSig !== lastEmptySig || scheduleDirty){
+      scheduleDirty = false;
       lastEmptySig = eSig;
       $('#page-grade').innerHTML = emptyState();
-      $('#page-sch').innerHTML = DATA.schedule && DATA.schedule.ready
-        ? schedulePage() : scheduleEmptyState();
-      bindRelogin(document);
+      $('#page-sch').innerHTML = schedulePage();
+      bindRelogin(document); bindSchRetry(document);
       bindOpenSetup(document);
     }
 
@@ -5533,8 +6604,8 @@ function render(){
   }
 
   /*  已完成的任务不再提醒 —— 只统计「未完成」的 */
-  const todo = tasks.filter(t => !t.completed);
-  const done = tasks.filter(t => t.completed);
+  const todo = tasks.filter(t => !isTaskComplete(t));
+  const done = tasks.filter(isTaskComplete);
 
   const overdue = todo.filter(t=>t.days_left!=null && t.days_left<0)
     .sort((a,b)=>a.days_left-b.days_left);
@@ -5575,7 +6646,8 @@ function render(){
    */
   const gradeKey = t =>
     [t.score, t.level, t.percent, t.graded ? 1 : 0, t.category,
-     t.completed ? 1 : 0, t.submitted ? 1 : 0].join('~');
+     isTaskComplete(t) ? 1 : 0, t.submitted ? 1 : 0,
+     hasManualCompletion(t) ? 1 : 0].join('~');
 
   /*  「今日新获得」台账的指纹。
    *
@@ -5587,8 +6659,8 @@ function render(){
   const _tnKey = tn => {
     if(!tn) return '';
     const g = (tn.grades || []).map(x =>
-      [x.title, x.score, x.level, x.percent].join('~'));
-    const k = (tn.tasks || []).map(x => [x.title, x.due_date].join('~'));
+      [x.title, gradeKey(x)].join('~'));
+    const k = (tn.tasks || []).map(x => [x.title, x.due_date, gradeKey(x)].join('~'));
     return [g.length, k.length, g.join(';'), k.join(';')].join('|');
   };
 
@@ -5597,7 +6669,7 @@ function render(){
     done.map(t => t.url + '|' + gradeKey(t)),
     done.length,
     DATA.updated, DATA.status, collapsed, openCourses,
-    (DATA.schedule||{}).updated, scheduleDirty,
+    scheduleStatusKey(), scheduleDirty,
     /*  课程总评：GPA 页与「课程与成绩」区块直接读它，
         改了总评也必须重绘。 */
     courses.map(c => c.class_id + ':' + (c.overall_percent ?? '')
@@ -5640,7 +6712,7 @@ function render(){
   /*  「我已完成」按钮的显示策略（用户要求）：
        有紧急待办（3 天内 / 已过期）→ 显示，方便快速清理
        完全没有紧急待办          → 自动隐藏，界面更干净
-       已经标记过的卡片始终显示「撤销」，否则无法反悔。 */
+       没有提交或成绩记录的手动标记仍可撤销。 */
   const showMark = urgent > 0;
 
   h += section('tasks',
@@ -5725,20 +6797,7 @@ function render(){
   /* 页签计数 */
   const bt = $('#badge-tasks'), bs = $('#badge-sch');
   if(bt) bt.textContent = todo.length;
-  /*  Teams 徽章：显示已同步的消息条数。
-      没同步过（还没连 Teams）就显示 —，不显示 0 ——
-      0 会让人以为「同步过了但没消息」。 */
-  const btm = $('#badge-tm');
-  if(btm && Array.isArray(TM_ITEMS)){
-    if(TM_ITEMS.length){
-      btm.textContent = TM_ITEMS.length > 99 ? '99+' : TM_ITEMS.length;
-      btm.title = `已同步 ${TM_ITEMS.length} 条消息`;
-    }else{
-      const st = TM_STATUS_CACHE || {};
-      btm.textContent = st.ready ? '0' : '—';
-      btm.title = st.ready ? '同步过，但没有消息' : '还没同步过 Teams';
-    }
-  }
+  tmBadge();
   if(bs){
     const sch = DATA.schedule||{};
     if(sch.ready){
@@ -5767,7 +6826,7 @@ function render(){
 
   bind();
   /*  空状态里的「修复」按钮也要绑定（它们不在 bind() 的扫描范围内） */
-  bindRelogin(document);
+  bindRelogin(document); bindSchRetry(document);
   /*  刚长出来的卡片还没贴液态玻璃的类（.lq / .lq-eff）。
       lqMark / lqFlow 本身幂等，已贴过的不重复。 */
   try{ lqFlow(document.body); }catch(e){}
@@ -5820,17 +6879,18 @@ function apiUnmarkDone(url, title, course){
 function patchLocalDone(url, done){
   const patch = (t) => {
     if(t.url !== url) return;
-    t.manual = done;
-    t.completed = done ? true : boolOf(t.submitted, t.graded);
+    const official = hasOfficialCompletion(t);
+    t.manual = done && !official;
+    t.completed = done || official;
   };
   (DATA?.tasks||[]).forEach(patch);
   (DATA?.courses||[]).forEach(c => (c.tasks||[]).forEach(patch));
 }
-const boolOf = (a,b) => !!(a || b);
 
 function markDone(url, btn){
   const t = findTaskByUrl(url);
   if(!t){ toast('找不到该任务，请先刷新', '', ''); return; }
+  if(isTaskComplete(t)) return;
   if(btn){ btn.innerHTML = icon('i-refresh','sm'); btn.style.pointerEvents = 'none'; }
 
   apiMarkDone(url, t.title, t.course).then(res=>{
@@ -5840,8 +6900,11 @@ function markDone(url, btn){
                btn.style.pointerEvents = ''; }
       return;
     }
-    patchLocalDone(url, true);
-    toast('已标记完成，不再提示', '', '好');
+    const current = findTaskByUrl(url);
+    if(current && !hasOfficialCompletion(current)){
+      patchLocalDone(url, true);
+      toast('已标记完成，不再提示', '', '好');
+    }
     lastSig = '';                     /* 强制重绘 */
     render();
   }).catch(e=>{
@@ -5853,9 +6916,10 @@ function markDone(url, btn){
 
 function unmarkDone(url, btn){
   const t = findTaskByUrl(url);
+  if(!t || !hasManualCompletion(t)) return;
   if(btn){ btn.innerHTML = icon('i-refresh','sm'); btn.style.pointerEvents = 'none'; }
 
-  apiUnmarkDone(url, t?.title || '', t?.course || '').then(res=>{
+  apiUnmarkDone(url, t.title, t.course).then(res=>{
     if(res && res.ok === false){
       toast('撤销失败：' + (res.error || '未知原因'), '', '');
       return;
@@ -5866,6 +6930,11 @@ function unmarkDone(url, btn){
     render();
   }).catch(e=>{
     toast('撤销失败：' + e, '', '');
+  }).finally(()=>{
+    if(btn?.isConnected){
+      btn.innerHTML = icon('i-undo','sm')+'撤销';
+      btn.style.pointerEvents = '';
+    }
   });
 }
 
@@ -6571,7 +7640,7 @@ function dpRender(url, d){
     h += `<div class="dp-desc">${esc(desc)}</div>`;
   }else{
     h += `<div class="dp-desc" style="color:var(--dim)">
-      老师没有写补充说明。</div>`;
+      ${d.ok ? '老师没有写补充说明。' : '暂时无法确认老师要求。'}</div>`;
   }
   h += `</div>`;
 
@@ -6740,7 +7809,11 @@ function bindDetail(){
       const badge = el.querySelector('.fdl');
       if(badge) badge.innerHTML = icon('i-refresh','sm');
       toast('正在下载 ' + name + ' ……', '', '');
-      Promise.resolve(apiDownloadFile(url, name, '')).finally(()=>{
+      const panel = el.closest('.dpanel');
+      const taskUrl = panel.dataset.dp;
+      const title = findTaskByUrl(taskUrl)?.title || panel.querySelector('.dp-head .t')?.textContent || '';
+      const tid = (/\/core_tasks\/(\d+)/.exec(taskUrl) || [])[1] || '';
+      Promise.resolve(apiDownloadFile(url, name, title, tid)).finally(()=>{
         delete el.dataset.busy;
         if(badge) badge.innerHTML = icon('i-download','sm');
       });
@@ -7362,7 +8435,8 @@ function bind(){
   document.querySelectorAll('.dlbtn[data-dl]').forEach(btn=>{
     btn.addEventListener('click', e=>{
       e.stopPropagation();
-      const [cid, tid, title] = btn.dataset.dl.split('|');
+      const [cid, tid, ...titleParts] = btn.dataset.dl.split('|');
+      const title = titleParts.join('|');
       if(btn.classList.contains('busy')) return;
       btn.classList.add('busy');
       btn.innerHTML = icon('i-refresh','sm');
@@ -7698,6 +8772,14 @@ document.addEventListener('keydown', e=>{
     return;
   }
 
+  const detail = $('#tmDetail');
+  if(detail && !detail.hidden){
+    e.preventDefault();
+    e.stopPropagation();
+    tmCloseDetail();
+    return;
+  }
+
   /*  ② 有面板开着 → 关掉那个面板（沿用原来的行为） */
   const panels = [
     ['#digest',    ()=> closeDigest()],
@@ -8003,29 +9085,48 @@ function apiTeamsSync(rounds){
     return window.pywebview.api.teams_sync(rounds == null ? 8 : rounds);
   return Promise.resolve({ok:false, reason:'当前模式不支持'});
 }
-/*  全部 Teams 消息（所有团队 / 所有频道）。
-    Teams 整页用这个 —— 数据来自后端全量抓取的结果，
-    每条都带 team / channel / date / kind 字段。 */
-function apiTmAll(kw, date, channel, team){
-  if(window.pywebview?.api?.tm_all)
-    return window.pywebview.api.tm_all(kw||'', date||'',
-                                       channel||'', team||'');
-  /* 预览 / 网页模式：退回 ec_list，至少能用 */
-  if(window.pywebview?.api?.ec_list)
-    return window.pywebview.api.ec_list(kw||'', date||'');
-  return Promise.resolve({ok:false, items:[], total:0});
+
+let TM_READ_TOKEN_PROMISE = null;
+
+async function apiTmRead(path){
+  if(!TM_READ_TOKEN_PROMISE){
+    TM_READ_TOKEN_PROMISE = window.pywebview.api.tm_read_token().then(result=>{
+      if(!result?.ok || typeof result.token !== 'string' || !result.token){
+        throw Error(result?.error || 'Teams 本地读取服务不可用');
+      }
+      return result.token;
+    });
+  }
+  const token = await TM_READ_TOKEN_PROMISE;
+  const controller = new AbortController();
+  const timeout = setTimeout(()=>controller.abort(), 8000);
+  try{
+    const response = await fetch(path, {
+      headers:{'X-MBPK-Teams-Token':token},
+      cache:'no-store',
+      mode:'same-origin',
+      signal:controller.signal
+    });
+    if(!response.ok) throw Error('Teams 本地读取失败，状态码 ' + response.status);
+    return await response.json();
+  }finally{
+    clearTimeout(timeout);
+  }
 }
-/*  Teams 全量数据的概览（团队数 / 频道数 / 帖子数 / 抓取时间） */
-function apiTmStats(){
-  if(window.pywebview?.api?.tm_stats) return window.pywebview.api.tm_stats();
-  return Promise.resolve({ok:false, nTeams:0, nChannels:0, nPosts:0});
+
+function apiTmSnapshot(includeItems){
+  if(window.pywebview?.api?.tm_read_token){
+    return apiTmRead('/_tm/snapshot?items=' + (includeItems ? '1' : '0'));
+  }
+  if(window.pywebview?.api?.tm_snapshot) return window.pywebview.api.tm_snapshot(includeItems);
+  return Promise.resolve({ok:true, items:[], stats:{}, status:{}});
 }
-/*  发起一次全量抓取（后台跑，用 apiTmCrawlStatus 轮询进度） */
-function apiTmCrawl(scroll, deep){
-  if(window.pywebview?.api?.tm_crawl) return window.pywebview.api.tm_crawl(scroll||10, !!deep);
+function apiTmCrawl(scroll, deep, team, channel, catalog){
+  if(window.pywebview?.api?.tm_crawl) return window.pywebview.api.tm_crawl(scroll||10, !!deep, team, channel, !!catalog);
   return Promise.resolve({ok:false, reason:'当前模式不支持'});
 }
 function apiTmCrawlStatus(){
+  if(window.pywebview?.api?.tm_read_token) return apiTmRead('/_tm/status');
   if(window.pywebview?.api?.tm_crawl_status)
     return window.pywebview.api.tm_crawl_status();
   return Promise.resolve({ok:true, running:false, message:''});
@@ -8159,10 +9260,21 @@ document.addEventListener('DOMContentLoaded',()=>{
 });
 window.addEventListener('pywebviewready', ()=>{
   poll(); pollWarm(); refreshDigestDot();
+  if(curTab === 4 && !tmSnapshotLoading()){
+    void tmLoad(false, TM_VIEW !== 'directory');
+  }
 });
 
 /* 页面重新可见时立即刷新一次（避免长时间最小化后数据陈旧） */
-document.addEventListener('visibilitychange',()=>{ if(!document.hidden){ poll(); pollWarm(); } });
+document.addEventListener('visibilitychange',()=>{
+  tmEcSyncView();
+  if(document.hidden) return;
+  poll();
+  pollWarm();
+  if(curTab === 4 || tmItemsVisible()) tmEnsureCache();
+  if(curTab === 4 && TM_VIEW_DIRTY) tmRenderSnapshot();
+});
+window.addEventListener('focus', tmResumeAfterLogin);
 
 
 /* ══════════════ 小浮窗（compact 形态）══════════════
@@ -8406,7 +9518,7 @@ function renderMini(){
   const st = document.getElementById('mnStats');
   if(st){
     const tasks = ((DATA || {}).tasks || []).map(liveTask);
-    const todo = tasks.filter(x => !x.completed);
+    const todo = tasks.filter(x => !isTaskComplete(x));
     const overdue = todo.filter(x =>
       x.days_left != null && x.days_left < 0).length;
     const s = (DATA || {}).summary || {};
@@ -9589,6 +10701,7 @@ const TOUR_STEPS = [
     sel: '#tabs',
     t: '五个页签',
     b: `<p>课程成绩 / 今日课表 / GPA / 资料 / Teams。</p>
+        <p>下载的文件会自动保存到桌面的<b>「学校资料」</b>。资料按课程归档，作业附件按任务归档，Teams 附件单独存放。</p>
         <p class="dim">每个页签右边的小数字是「这个页有几件事」。<br>
         左右滑动、横向滚轮、方向键也能切页。</p>`,
   },
@@ -10424,14 +11537,14 @@ function todayNewBlock(){
   let inner = '';
   if(grades.length){
     inner += `<div class="tn-group">
-      <div class="tn-h"><span class="tn-tag">新成绩</span>
+      <div class="tn-h"><span class="tn-tag">发现的成绩</span>
         <span class="tn-n">${grades.length}</span></div>
       ${taskCards(grades, {showMark:false})}
     </div>`;
   }
   if(tasks.length){
     inner += `<div class="tn-group">
-      <div class="tn-h"><span class="tn-tag task">新作业</span>
+      <div class="tn-h"><span class="tn-tag task">发现的作业</span>
         <span class="tn-n">${tasks.length}</span></div>
       ${taskCards(tasks, {showMark:false})}
     </div>`;
@@ -10439,7 +11552,7 @@ function todayNewBlock(){
 
   const total = grades.length + tasks.length;
   return section('todaynew',
-    `${icon('i-sparkle','sm inl')}今日新获得`,
+    `${icon('i-sparkle','sm inl')}今日发现`,
     `<span class="cnt">${total}</span>`,
     inner);
 }
@@ -10479,3 +11592,13 @@ if(!window.pywebview){
     getData(){ return DATA; }
   };
 }
+
+/*  ★ 直接绑定，不要等 DOMContentLoaded ★
+      app.js 是在 body 末尾加载的，那时 DOM 已经解析完 ——
+      再挂 DOMContentLoaded 会因为「事件早就过去了」而永远不触发，
+      表现就是帮助弹窗的按钮全都点不动。 */
+(function(){
+  const run = ()=>{ try{ bindHelp(); bindCrashBar(); }catch(e){ if(window.console) console.warn(e); } };
+  if(document.readyState === 'loading'){ document.addEventListener('DOMContentLoaded', run); }
+  else { run(); }
+})();

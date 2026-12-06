@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import subprocess
 import time
 import urllib.error
@@ -70,63 +69,6 @@ def is_running(profile_dir: Path) -> bool:
         return False
 
 
-# ── 日常浏览器的 User Data 目录（复用登录态时用）──
-_USER_DATA_DIRS = {
-    "msedge.exe": ("Microsoft", "Edge", "User Data"),
-    "chrome.exe": ("Google", "Chrome", "User Data"),
-    "brave.exe": ("BraveSoftware", "Brave-Browser", "User Data"),
-}
-
-
-def _user_data_dir_of(exe: Path) -> Path | None:
-    """这个浏览器装在哪，它的日常 User Data 目录就在哪。"""
-    name = exe.name.lower()
-    parts = _USER_DATA_DIRS.get(name)
-    if not parts and "chromium" in str(exe).lower():
-        parts = ("Chromium", "User Data")
-    if not parts:
-        return None
-    base = os.environ.get("LOCALAPPDATA")
-    if not base:
-        return None
-    d = Path(base).joinpath(*parts)
-    return d if d.is_dir() else None
-
-
-def _profile_in_use(profile_dir: Path) -> bool:
-    """这个 user-data-dir 是否已被某个在跑的浏览器占用。"""
-    try:
-        return bool(list_profile_pids(profile_dir))
-    except Exception:
-        return False
-
-
-def _effective_profile(profile_dir: Path, exe: Path) -> Path:
-    """决定本次用哪个 user-data-dir。
-
-    默认用自己的独立 profile；
-    开了 reuse 且日常浏览器没在跑 → 用日常的（直接继承登录态）。
-    """
-    try:
-        reuse = bool(getattr(config, "BROWSER_REUSE_PROFILE", False))
-    except Exception:
-        reuse = False
-    if not reuse:
-        return profile_dir
-
-    real = _user_data_dir_of(exe)
-    if real is None:
-        log.info("复用登录态：找不到日常浏览器的 User Data 目录，改用独立 profile")
-        return profile_dir
-    if _profile_in_use(real):
-        #  ★ 这时候硬用会失败：浏览器会把新进程转交给已开实例，CDP 端口起不来。
-        log.info("复用登录态：%s 正在运行，先退回独立 profile"
-                 "（关掉它之后下次自动继承登录态）", real)
-        return profile_dir
-    log.info("复用登录态：使用日常浏览器的数据目录 %s", real)
-    return real
-
-
 def launch(profile_dir: Path,
     headless: bool = False,
     url: str | None = None,
@@ -146,12 +88,7 @@ def launch(profile_dir: Path,
     """
     exe = find_edge()
     if exe is None:
-        raise FileNotFoundError("未找到 msedge.exe，请确认已安装 Microsoft Edge")
-
-    #  ★ 先决定用哪个 user-data-dir ★
-    #    开了「复用日常浏览器登录」且那个浏览器没在跑时，直接用它的真实目录，
-    #    这样 Chrome 里登录过的 Teams，程序拿来就能用，不用再登一次。
-    profile_dir = _effective_profile(profile_dir, exe)
+        raise FileNotFoundError("未找到可用的 Chromium 浏览器，请安装 Edge、Chrome、Brave 或 Chromium")
 
     profile_dir.mkdir(parents=True, exist_ok=True)
     if not is_running(profile_dir):
@@ -183,6 +120,12 @@ def launch(profile_dir: Path,
         #  减少后台节流，保证长时间抓取稳定
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
+        #  ★ 允许本机 CDP 的 WebSocket 连接 ★
+        #    Chrome/Edge 111+ 起，DevTools 的 WS 会校验 Origin，
+        #    没带这个开关时 attach 会被服务端直接断开 ——
+        #    报出来是 ConnectionResetError(10054)，看起来像"网络断了"，
+        #    实际是本机连接被拒。没有它，页面永远读不到输入框。
+        "--remote-allow-origins=*",
     ]
 
     #  ★★ 不走系统代理 ★★
@@ -241,30 +184,113 @@ def terminate(popen_obj: subprocess.Popen | None) -> None:
 
 # --------------------- 按数据目录精确关闭浏览器 ---------------------
 
-def list_profile_pids(profile_dir: Path) -> list[int]:
-    """列出命令行中包含本数据目录的 msedge.exe 进程号。
+def _command_line_args(command_line: str) -> list[str]:
+    """按 Windows 参数规则解析含空格、引号或 Unicode 的命令行。"""
+    import ctypes
 
-    只匹配我们自己的 profile，**绝不会碰到用户日常使用的 Edge**。
-    """
-    marker = str(profile_dir).replace("'", "''")
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" "
-        f"| Where-Object {{ $_.CommandLine -like '*{marker}*' }} "
-        "| Select-Object -ExpandProperty ProcessId"
-    )
+    parse = ctypes.windll.shell32.CommandLineToArgvW
+    parse.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    release = ctypes.windll.kernel32.LocalFree
+    release.argtypes = [ctypes.c_void_p]
+    release.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    args = parse(command_line, ctypes.byref(count))
+    if not args:
+        return []
     try:
-        #  ★ 必须走 proc.run —— 直接 subprocess 会弹控制台黑框，
-        #    而这里在循环里被反复调用（0.5.1 的「狂跳黑框」就是这么来的）
-        out = proc.run(["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True, text=True, timeout=30,
-        ).stdout
+        return [args[index] for index in range(count.value)]
+    finally:
+        release(args)
+
+
+def _uses_profile(command_line: str, expected_profile: str) -> bool:
+    profile = ""
+    for arg in _command_line_args(command_line)[1:]:
+        if arg == "--":
+            break
+        name, sep, value = arg.partition("=")
+        if sep and name.lower() == "--user-data-dir":
+            profile = value
+    return os.path.isabs(profile) and os.path.normcase(os.path.normpath(profile)) == expected_profile
+
+
+def list_profile_pids(profile_dir: Path) -> list[int]:
+    """只列出数据目录参数精确匹配的 Chromium 进程。"""
+    from . import browser
+
+    def wql_name(name: str) -> str:
+        return name.replace("\\", "\\\\").replace("'", "\\'")
+
+    names = browser.process_names()
+    process_filter = " OR ".join(f"Name='{wql_name(name)}'" for name in sorted(names))
+    ps = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+          "Get-CimInstance Win32_Process -Filter $env:MBPK_BROWSER_PROCESS_FILTER "
+          "-Property Name,ProcessId,CommandLine | Select-Object Name,ProcessId,CommandLine "
+          "| ConvertTo-Json -Compress")
+    try:
+        out = proc.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                       env={**os.environ, "MBPK_BROWSER_PROCESS_FILTER": process_filter},
+                       capture_output=True, encoding="utf-8", timeout=4, check=True).stdout
+        rows = json.loads(out) if out.strip() else []
+        if isinstance(rows, dict):
+            rows = [rows]
+        expected = os.path.normcase(os.path.abspath(profile_dir))
+        return [row["ProcessId"] for row in rows
+                if str(row.get("Name") or "").lower() in names
+                and isinstance(row.get("ProcessId"), int) and row["ProcessId"] > 0
+                and row.get("CommandLine") and _uses_profile(row["CommandLine"], expected)]
     except Exception:
         return []
-    pids: list[int] = []
-    for line in out.splitlines():
-        line = line.strip()
-        if line.isdigit():
-            pids.append(int(line))
-    return pids
+
+
+def hard_reset(profile_dir: Path) -> None:
+    """把同 profile 的残留清干净：进程 + 调试端口文件 + 单例锁。
+
+    ★ 为什么必须做 ★
+      Edge 异常退出后会留下 DevToolsActivePort（里面是**上一次**的端口）
+      和 SingletonLock。下一次启动要么直接退出，要么读端口读到旧的、
+      连上去什么也没有 —— 表现出来就是「浏览器起了，但页面是空的」。
+    """
+    try:
+        for pid in list_profile_pids(profile_dir):
+            try:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                               capture_output=True, timeout=10)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    for name in ("DevToolsActivePort", "SingletonLock",
+                 "SingletonCookie", "SingletonSocket"):
+        try:
+            (Path(profile_dir) / name).unlink(missing_ok=True)
+        except Exception:
+            pass
+    time.sleep(0.6)
+
+
+def launch_supervised(profile_dir: Path, headless: bool = True,
+                      url: str | None = None, tries: int = 3,
+                      wait: float = 20.0):
+    """带重试与清理的启动：返回 (Popen, port)。
+
+    每次尝试前都 hard_reset，成功后立刻返回；全部失败抛 TimeoutError。
+    这样偶发的「端口没起来」不会直接变成一次失败的登录。
+    """
+    last: Exception | None = None
+    for i in range(1, tries + 1):
+        try:
+            hard_reset(profile_dir)
+            proc = launch(profile_dir, headless=headless, url=url)
+            port = wait_for_port(profile_dir, timeout=wait)
+            if i > 1:
+                log.info("浏览器第 %d 次启动成功（端口 %s）", i, port)
+            return proc, port
+        except Exception as e:
+            last = e
+            log.warning("浏览器第 %d 次启动失败：%s", i, e)
+    raise TimeoutError(f"Edge 连续 {tries} 次没起来：{last}")
 
 
 def close_profile_browser(profile_dir: Path, timeout: float = 25.0) -> int:
@@ -342,14 +368,23 @@ _JS_SCROLL_INTO = r"""
 class CDP:
     """浏览器级 CDP 连接，支持扁平会话（flatten session）。"""
 
-    def __init__(self, port: int, timeout: float = 60.0) -> None:
+    def __init__(self, port: int, timeout: float = 60.0, *,
+                 connect_timeout: float | None = None) -> None:
         self.port = port
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=5
+        deadline = time.monotonic() + connect_timeout if connect_timeout is not None else None
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version",
+                                   timeout=min(5, connect_timeout) if connect_timeout is not None else 5
         ) as r:
             self.version = json.loads(r.read().decode("utf-8"))
         ws_url = self.version["webSocketDebuggerUrl"]
-        self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True, max_size=None
+        setup_timeout = timeout
+        if deadline is not None:
+            setup_timeout = min(timeout, deadline - time.monotonic())
+            if setup_timeout <= 0:
+                raise TimeoutError("连接浏览器调试端口超时")
+        self.ws = websocket.create_connection(ws_url, timeout=setup_timeout, suppress_origin=True, max_size=None
         )
+        self.ws.settimeout(timeout)
         self._id = 0
         self.events: list[dict] = []      # 收到的 CDP 事件（供网络监听等使用）
 
@@ -378,17 +413,24 @@ class CDP:
           失败得快，调用方也好重试。
         """
         self._id += 1
-        msg: dict = {"id": self._id, "method": method}
+        request_id = self._id
+        msg: dict = {"id": request_id, "method": method}
         if params:
             msg["params"] = params
         if session_id:
             msg["sessionId"] = session_id
 
         old_to = None
+        restore_timeout = False
+        deadline = None
         if timeout is not None:
+            if timeout <= 0:
+                raise TimeoutError(f"{method}: CDP 请求超时")
+            deadline = time.monotonic() + timeout
             try:
                 old_to = self.ws.gettimeout()
                 self.ws.settimeout(timeout)
+                restore_timeout = True
             except Exception:
                 old_to = None
 
@@ -396,11 +438,16 @@ class CDP:
             self.ws.send(json.dumps(msg))
 
             while True:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"{method}: CDP 请求超时")
+                    self.ws.settimeout(remaining)
                 raw = self.ws.recv()
                 if not raw:
                     raise CDPError("CDP 连接已关闭")
                 data = json.loads(raw)
-                if data.get("id") != self._id:
+                if data.get("id") != request_id:
                     # 是事件 → 存入缓冲，供 drain_events 取用
                     if "method" in data:
                         self.events.append(data)
@@ -409,14 +456,14 @@ class CDP:
                     raise CDPError(f"{method}: {data['error'].get('message')}")
                 return data.get("result", {})
         finally:
-            if old_to is not None:
+            if restore_timeout:
                 try:
                     self.ws.settimeout(old_to)
                 except Exception:
                     pass
 
     def fire(self, method: str, params: dict | None = None,
-             session_id: str | None = None) -> int:
+             session_id: str | None = None, timeout: float | None = None) -> int:
         """发一条 CDP 命令，**不等响应**，立刻返回。
 
         ★ 什么时候需要这个 ——
@@ -436,13 +483,24 @@ class CDP:
         返回这次用的消息 id（便于在 events 里对号）。
         """
         self._id += 1
-        msg: dict = {"id": self._id, "method": method}
+        request_id = self._id
+        msg: dict = {"id": request_id, "method": method}
         if params:
             msg["params"] = params
         if session_id:
             msg["sessionId"] = session_id
-        self.ws.send(json.dumps(msg))
-        return self._id
+        if timeout is None:
+            self.ws.send(json.dumps(msg))
+            return request_id
+        if timeout <= 0:
+            raise TimeoutError(f"{method}: CDP 请求超时")
+        previous_timeout = self.ws.gettimeout()
+        self.ws.settimeout(timeout)
+        try:
+            self.ws.send(json.dumps(msg))
+            return request_id
+        finally:
+            self.ws.settimeout(previous_timeout)
 
     def drain_events(self, method_filter: str | None = None) -> list[dict]:
         """取出并清空已缓冲的事件。"""
@@ -478,40 +536,45 @@ class CDP:
             except Exception:
                 pass
 
-    def close(self) -> None:
+    def close(self, *, timeout: float = 3) -> None:
         try:
-            self.ws.close()
+            self.ws.close(timeout=timeout)
         except Exception:
             pass
 
     # ---- 目标管理 ----
 
-    def targets(self) -> list[dict]:
-        return self.send("Target.getTargets").get("targetInfos", [])
+    def targets(self, *, timeout: float | None = None) -> list[dict]:
+        return self.send("Target.getTargets", timeout=timeout).get("targetInfos", [])
 
-    def attach(self, target_id: str) -> str:
-        r = self.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+    def attach(self, target_id: str, *, timeout: float | None = None) -> str:
+        r = self.send("Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=timeout)
         return r["sessionId"]
 
-    def create(self, url: str = "about:blank") -> tuple[str, str]:
-        t = self.send("Target.createTarget", {"url": url})
+    def create(self, url: str = "about:blank", *, deadline: float | None = None) -> tuple[str, str]:
+        def left():
+            return deadline - time.monotonic() if deadline is not None else None
+
+        t = self.send("Target.createTarget", {"url": url}, timeout=left())
         tid = t["targetId"]
-        return tid, self.attach(tid)
+        return tid, self.attach(tid, timeout=left())
 
 
 class Page:
     """单个页面的读写句柄（接口刻意与常用浏览器 API 保持一致）。"""
 
-    def __init__(self, cdp: CDP, session_id: str, target_id: str) -> None:
+    def __init__(self, cdp: CDP, session_id: str, target_id: str, *,
+                 deadline: float | None = None) -> None:
         self.cdp = cdp
         self.sid = session_id
         self.tid = target_id
-        self._enable()
+        self._enable(deadline)
 
-    def _enable(self) -> None:
+    def _enable(self, deadline: float | None = None) -> None:
         for m in ("Page.enable", "Runtime.enable"):
             try:
-                self.cdp.send(m, session_id=self.sid)
+                self.cdp.send(m, session_id=self.sid,
+                              timeout=deadline - time.monotonic() if deadline is not None else None)
             except CDPError:
                 pass
 
@@ -539,7 +602,8 @@ class Page:
         "})()"
     )
 
-    def eval(self, expression: str, await_promise: bool = True) -> Any:
+    def eval(self, expression: str, await_promise: bool = True, *,
+             timeout: float | None = None) -> Any:
         """求值一个 JS 表达式并取回值。
 
         自动兼容三种写法（都是踩过的坑）：
@@ -550,19 +614,20 @@ class Page:
         #  末尾分号会让 `let __r = (EXPR)` 变成语法错误，先剥掉
         expr = expression.strip().rstrip(";").strip()
         src = self._WRAP.replace("EXPR", f"\n{expr}\n")
-        r = self._raw_eval(src, await_promise=True)
+        r = self._raw_eval(src, await_promise=True, timeout=timeout)
         self._exc(r, "eval")
         return (r.get("result") or {}).get("value")
 
-    def call(self, fn_source: str, *args: Any) -> Any:
+    def call(self, fn_source: str, *args: Any, timeout: float | None = None) -> Any:
         """调用带参数的 JS 函数：``p.call("(a,b)=>a+b", 1, 2)``。
 
         参数走 JSON，不用操心引号转义。
         """
         payload = json.dumps(list(args), ensure_ascii=False)
-        return self.eval(f"({fn_source}).apply(null, {payload})")
+        return self.eval(f"({fn_source}).apply(null, {payload})", timeout=timeout)
 
-    def _raw_eval(self, expression: str, await_promise: bool = False) -> dict:
+    def _raw_eval(self, expression: str, await_promise: bool = False,
+                  timeout: float | None = None) -> dict:
         return self.cdp.send("Runtime.evaluate",
             {
                 "expression": expression,
@@ -570,7 +635,7 @@ class Page:
                 "awaitPromise": await_promise,
                 "userGesture": False,
             },
-            session_id=self.sid,
+            session_id=self.sid, timeout=timeout,
         )
 
     def click(self, selector: str, index: int = 0) -> bool:
@@ -599,22 +664,26 @@ class Page:
         time.sleep(ms / 1000.0)
 
     def goto(self, url: str, wait_until: str | None = None, timeout: int = 45000) -> None:
-        """导航并在 readyState 就绪后返回。"""
-        self.cdp.send("Page.navigate", {"url": url}, session_id=self.sid)
-        self._wait_ready(timeout)
+        """在同一个时限内导航并等待 readyState；none 由调用方检查具体内容。"""
+        deadline = time.monotonic() + timeout / 1000.0
+        result = self.cdp.send("Page.navigate", {"url": url}, session_id=self.sid,
+                               timeout=deadline - time.monotonic())
+        if result.get("errorText") and result["errorText"] != "net::ERR_ABORTED":
+            raise CDPError(result["errorText"])
+        if wait_until != "none":
+            self._wait_ready(max(0, int((deadline - time.monotonic()) * 1000)))
 
     def _wait_ready(self, timeout: int = 45000) -> None:
-        deadline = time.time() + timeout / 1000.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout / 1000.0
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
-                state = self.eval("document.readyState")
-            except CDPError:
-                time.sleep(0.25)
-                continue
+                state = self.eval("document.readyState", timeout=min(remaining, 1.0))
+            except (CDPError, TimeoutError, websocket.WebSocketTimeoutException):
+                state = None
             if state in ("interactive", "complete"):
-                time.sleep(0.35)      # 给 SPA 一点渲染时间
+                time.sleep(min(0.35, max(0, deadline - time.monotonic())))
                 return
-            time.sleep(0.25)
+            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
 
     # ---- 同源请求（用页面自身的 fetch，天然带上 Cookie） ----
 

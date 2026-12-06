@@ -4,16 +4,19 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 
 from . import (cdp, config, digest, httpclient, manual_done,
                store, today_new)
 from .lock import scrape_lock_ex
-from .models import Course, Schedule, Task
-from .scraper import Scraper, summarize_courses
+from .models import CategoryAverage, Course, Schedule, Task
+from .scraper import Scraper, days_until, summarize_courses
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +26,8 @@ log = logging.getLogger(__name__)
 FETCH_MODE = "http"
 
 _lock = threading.Lock()
+_schedule_lock = threading.Lock()
+_schedule_last_forced = False
 
 #  状态取值（0.5.2 从五个扩到七个）
 #    idle         还没抓过
@@ -235,6 +240,7 @@ def save_cache_now() -> None:
 
 def load_from_cache() -> bool:
     cached = store.load_cache()
+    _restore_schedule(cached.get("schedule") if cached else None)
     if not cached:
         return False
     try:
@@ -246,10 +252,12 @@ def load_from_cache() -> bool:
             course = Course(**d)
             course.tasks = [Task(**t) for t in task_dicts]
             courses.append(course)
+        # 刷新前也要用缓存里已知的提交与成绩状态判定手动标记。
+        manual_done.apply(tasks)
+        manual_done.apply(t for c in courses for t in c.tasks)
         _set(tasks=tasks, courses=courses,
             updated=cached.get("updated", ""),
             summary=cached.get("summary", {}),
-            schedule=cached.get("schedule", Schedule().to_dict()),
             status="ok" if (tasks or courses) else "idle",
             message="",
         )
@@ -260,6 +268,27 @@ def load_from_cache() -> bool:
 
 
 # ---------------------------------------------------------------- 抓取
+
+def _retain_cached_tasks(course: Course, previous: list[Task]) -> bool:
+    """在任务或成绩未读到时沿用上一份已知数据。只修改用于显示的课程。"""
+    retained = False
+    old_by_key = {(t.url or t.title): t for t in previous}
+    tasks = []
+    for task in course.tasks:
+        old = old_by_key.pop(task.url or task.title, None)
+        explicit = course.task_list_complete and task.grade_unpublished
+        if old and old.graded and not task.graded and not explicit:
+            task = replace(task, graded=True, score=old.score, level=old.level,
+                           percent=old.percent, score_num=old.score_num, score_max=old.score_max,
+                           completed=True, grade_unpublished=False)
+            retained = True
+        tasks.append(task)
+    if not course.task_list_complete and old_by_key:
+        tasks.extend(replace(t, days_left=days_until(t.due_date)) for t in old_by_key.values())
+        retained = True
+    course.tasks = tasks
+    return retained
+
 
 def refresh_courses_only(
     names: list[str] | None = None,
@@ -334,7 +363,7 @@ def refresh_courses_only(
         before[c.name] = {(t.title or ""): (t.score or "") for t in c.tasks}
 
     try:
-        _fetch_courses_parallel(targets, workers=workers)
+        _fetch_courses_parallel(targets, workers=workers, retain_cached=True)
     except Exception as e:
         log.warning("按需刷新失败：%s", e)
         with _lock:
@@ -463,7 +492,8 @@ def _retry(fn, label: str, tries: int = 3, default=None, delay: float = 1.2):
     return default
 
 
-def _fetch_courses_parallel(courses: list[Course], workers: int = 3) -> list[Task]:
+def _fetch_courses_parallel(courses: list[Course], workers: int = 3, *,
+                            retain_cached: bool = False) -> list[Task]:
     """并行抓取多门课程（仅 HTTP 模式）。
 
     每门课需要 3 次请求（主页 / core_tasks / units），串行 9 门课要 27 次
@@ -478,6 +508,7 @@ def _fetch_courses_parallel(courses: list[Course], workers: int = 3) -> list[Tas
     log.info("并行抓取 %d 门课程（%d 线程）……", len(courses), workers)
 
     def one(course: Course) -> list[Task]:
+        course.task_list_complete = False
         """抓一门课。失败重试（网络抖动时很常见）。
 
          每次重试都用**全新**的 HttpSession 与全新 probe —— 因为 scraper 会把
@@ -527,8 +558,11 @@ def _fetch_courses_parallel(courses: list[Course], workers: int = 3) -> list[Tas
                     class_id=course.class_id,
                 )
                 sc.fetch_course_detail(probe)
+                course.task_list_complete = probe.task_list_complete
                 #  任务拿到了就并入；成绩册可能同时带回来，所以下面几项单独判
                 if probe.tasks:
+                    if retain_cached:
+                        _retain_cached_tasks(probe, course.tasks)
                     course.tasks = probe.tasks
                     course.teacher = probe.teacher or course.teacher
                 if probe.categories:
@@ -566,10 +600,31 @@ def _fetch_courses_parallel(courses: list[Course], workers: int = 3) -> list[Tas
 
     tasks: list[Task] = []
     done = 0
+    import time as _t
+    t0 = _t.time()
+    last_tick = [t0]
+    active: dict = {}          # future -> 课程名（正在读的）
+
+    def _progress(final: bool = False) -> None:
+        el = int(_t.time() - t0)
+        names = list(active.values())[:3]
+        who = ("正在读：" + "、".join(n[:8] for n in names)) if names else ""
+        stall = ""
+        if done and (_t.time() - last_tick[0]) > 45:
+            stall = "　服务器响应较慢，正在重试…"
+        hint = "" if final else (f"　{who}" if who else "")
+        _set(message=f"已读取 {done}/{len(courses)} 门课程"
+                     f"（共 {len(tasks)} 个任务）· 已用 {el} 秒{hint}{stall}")
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(one, c): c for c in courses}
+        for fut, c in futures.items():
+            active[fut] = c.name
+        _progress()
+
         for fut in as_completed(futures):
             c = futures[fut]
+            active.pop(fut, None)
             try:
                 got = fut.result()
             except Exception as e:
@@ -577,10 +632,12 @@ def _fetch_courses_parallel(courses: list[Course], workers: int = 3) -> list[Tas
                 got = []
             tasks.extend(got)
             done += 1
-            _set(message=f"已读取 {done}/{len(courses)} 门课程"
-                         f"（共 {len(tasks)} 个任务）……")
+            last_tick[0] = _t.time()
+            _progress()
 
-    log.info("并行抓取完成：%d 个任务", len(tasks))
+    _progress(final=True)
+    log.info("并行抓取完成：%d 个任务（用时 %.0f 秒）",
+             len(tasks), _t.time() - t0)
     return tasks
 
 
@@ -883,6 +940,25 @@ def _run_refresh_locked() -> None:
                 _set(message=f"注意：{names} 未取到，其余已更新")
                 partial_courses = [c.name for c in still]
 
+        # 拆开本轮观测和显示用缓存，避免把旧分送回历史库或「今日发现」。
+        observed_courses = [replace(c) for c in courses]
+        observed_tasks = all_tasks
+        complete_courses = {c.name for c in observed_courses if c.task_list_complete}
+        previous = {(c.get("class_id") or c.get("name")): c for c in (cached.get("courses") or [])}
+        for c in courses:
+            prior = previous.get(c.class_id or c.name, {})
+            retained = _retain_cached_tasks(c, [Task(**t) for t in prior.get("tasks", [])])
+            if not c.task_list_complete and (c.tasks or prior.get("tasks")):
+                if not c.categories:
+                    c.categories = [CategoryAverage(**item) for item in prior.get("categories", [])]
+                if c.overall_percent is None:
+                    c.overall_percent = prior.get("overall_percent")
+                    c.overall_level = c.overall_level or prior.get("overall_level", "")
+                retained = True
+            if retained and c.name not in partial_courses:
+                partial_courses.append(c.name)
+        all_tasks = [t for c in courses for t in c.tasks]
+
         scraper.save_report()
         summary = summarize_courses(courses,
                                     getattr(scraper, "official_gpa", None))
@@ -903,19 +979,21 @@ def _run_refresh_locked() -> None:
             log.warning("附件探测失败，不影响主流程：%s", e)
 
         # 课表：独立抓取（失败不影响成绩数据）
-        schedule = _fetch_schedule()
+        schedule = _refresh_schedule()
+        schedule_ready = schedule.get("ready") and not schedule.get("stale")
 
         payload = {
             "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "tasks": [t.to_dict() for t in all_tasks],
             "courses": [c.to_dict() for c in courses],
             "summary": summary,
-            "schedule": schedule.to_dict(),
+            "schedule": _schedule_view(),
         }
         store.save_cache(payload)
         try:
-            store.record_snapshot(summary.get("mean_percent"), {
-                "courses": len(courses), "tasks": len(all_tasks)})
+            if not partial_courses:
+                store.record_snapshot(summary.get("mean_percent"), {
+                    "courses": len(courses), "tasks": len(all_tasks)})
         except Exception as e:
             log.warning("写入历史库失败：%s", e)
 
@@ -923,12 +1001,13 @@ def _run_refresh_locked() -> None:
             #  ★ 记下「当天界面显示的数字」★
             #    历史段由成绩反推，但反推的聚合方式与界面显示并不相同，
             #    同一天会出现两个数。所以每天额外记一条：一天一条，只记不推。
-            store.record_daily_gpa(
-                percent=summary.get("mean_percent"),
-                value=summary.get("gpa_estimated")
-                if summary.get("gpa_estimated") is not None
-                else summary.get("gpa"),
-            )
+            if not partial_courses:
+                store.record_daily_gpa(
+                    percent=summary.get("mean_percent"),
+                    value=summary.get("gpa_estimated")
+                    if summary.get("gpa_estimated") is not None
+                    else summary.get("gpa"),
+                )
         except Exception as e:
             log.warning("写入每日记录失败：%s", e)
 
@@ -936,7 +1015,7 @@ def _run_refresh_locked() -> None:
         #  成绩历史（修复：以前 record_grades 定义了但从未被调用，
         #   所以 grades 表一直是空的）
         try:
-            n_g = store.record_grades(courses)
+            n_g = store.record_grades(observed_courses, complete_courses=complete_courses)
             #  ★ 成绩被学校收回时，把「今日新增」里对应的条目也撤掉，
             #    否则界面会一直挂着一条已经不存在的成绩。
             try:
@@ -965,17 +1044,19 @@ def _run_refresh_locked() -> None:
         cov = {
             "courses": len(courses),
             "courses_partial": partial_courses,
-            "tasks": len(all_tasks),
-            "graded": sum(1 for t in all_tasks if t.graded),
-            "with_attachment": sum(1 for t in all_tasks if t.has_attachment),
-            "schedule_lessons": len(schedule.lessons) if schedule.ready else 0,
-            "schedule_ready": bool(schedule.ready),
-            "schedule_periods": len(schedule.periods or []),
+            "tasks": len(observed_tasks),
+            "graded": sum(1 for t in observed_tasks if t.graded),
+            "with_attachment": sum(1 for t in observed_tasks if t.has_attachment),
+            "schedule_lessons": len(schedule["lessons"]) if schedule_ready else 0,
+            "schedule_ready": bool(schedule_ready),
+            "schedule_periods": len(schedule["periods"]) if schedule_ready else 0,
         }
 
         msg = f"已更新：{len(all_tasks)} 个任务 / {len(courses)} 门课程"
-        if schedule.ready:
-            msg += f" / 课表 {len(schedule.lessons)} 节"
+        if partial_courses:
+            msg = f"部分课程未完整读取（{len(partial_courses)} 门），缺失处沿用已有数据"
+        if schedule_ready:
+            msg += f" / 课表 {len(schedule['lessons'])} 节"
 
         #  「本次成功，但确实什么都没有」要单独说 ——
         #   不然用户看到「已更新： 0 个任务」会以为是读取出错了。
@@ -986,7 +1067,6 @@ def _run_refresh_locked() -> None:
             msg = f"本次读取成功：没有待办，也没有课程（已读到 {len(courses)} 门课）"
 
         _set(tasks=all_tasks, courses=courses, summary=summary,
-            schedule=schedule.to_dict(),
             updated=payload["updated"], status=st, message=msg,
             coverage=cov,
             last_attempt_ts=time.time(), last_attempt_ok=True,
@@ -999,12 +1079,8 @@ def _run_refresh_locked() -> None:
         #    ① 先试着生成「今天的晚报」（仅工作日 21:00 后、且今天还没生成过）
         #       —— 必须在存新快照**之前**做，否则 diff 会变成空
         #    ② 再把本次数据存为「上次快照」，供下次 diff 用
+        snapshot_data = {"tasks": payload["tasks"], "courses": payload["courses"], "status": "ok"}
         try:
-            snapshot_data = {
-                "tasks": [t.to_dict() for t in all_tasks],
-                "courses": [c.to_dict() for c in courses],
-                "status": "ok",
-            }
             made = digest.ensure_today(snapshot_data)
             if made:
                 log.info("晚报已生成：%s", made.get("date"))
@@ -1017,9 +1093,10 @@ def _run_refresh_locked() -> None:
         #  否则早上看得到、下午就看不到了（快照被覆盖）。
         #  详细理由见 app/today_new.py 的模块说明。
         try:
-            from . import today_new
-
-            today_new.update(snapshot_data)
+            today_new.update({
+                "tasks": [t.to_dict() for t in observed_tasks],
+                "complete_courses": complete_courses,
+            })
         except Exception as e:
             log.warning("今日新增台账更新失败，不影响主流程：%s", e)
 
@@ -1081,67 +1158,167 @@ def refresh_sync() -> None:
 
 # ==================== 课表 ====================
 
-def _fetch_schedule() -> Schedule:
-    """抓取课表。**token 失效会先自动续期**，用户不需要做任何事。
+def _schedule_view() -> dict:
+    with _lock:
+        return dict(_state["schedule"])
 
-    用户要求：「不要出现无法打开课表、让我自己运行某个 python 程序这种」。
-    所以这里的策略是：
-        1. 直接抓  → 成功就完事
-        2. 失败且看起来是「token 失效」→ 自动登录续期 → 再抓一次
-        3. 续期也失败 → 返回友好提示（不说「请运行 xxx.py」）
-    """
+
+def _read_schedule_json(path: Path, *, embedded: bool = False) -> dict | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(value, dict):
+            value = value.get("schedule") if embedded else value
+            return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _usable_schedule(value: dict | None) -> bool:
+    return bool(isinstance(value, dict) and value.get("ready") is True
+                and isinstance(value.get("updated"), str) and value["updated"]
+                and isinstance(value.get("lessons"), list) and isinstance(value.get("periods"), list))
+
+
+def _schedule_cache_path() -> Path:
+    return config.DATA_DIR / "schedule_cache.json"
+
+
+def _cached_schedule() -> dict | None:
+    path = _schedule_cache_path()
+    for file in (path, path.with_suffix(".json.bak")):
+        candidate = _read_schedule_json(file)
+        if _usable_schedule(candidate):
+            return candidate
+    return None
+
+
+def _legacy_schedule_error(embedded: dict | None) -> dict:
+    if not isinstance(embedded, dict) or embedded.get("ready") or not isinstance(embedded.get("error"), str):
+        return {}
+    error = embedded["error"]
+    if not error:
+        return {}
+    if error == "接口 HTTP 0":
+        return {"error": "暂时无法连接课表服务，可以重试", "error_kind": "network"}
+    return {"error": error, "error_kind": embedded.get("error_kind") or "service"}
+
+
+def _restore_schedule(embedded: dict | None = None) -> None:
+    """Hydrate the timetable independently of the grade cache."""
+    with _lock:
+        current = _state["schedule"]
+        cached = _cached_schedule()
+        if cached:
+            if not _usable_schedule(current) or cached["updated"] > current["updated"]:
+                _state["schedule"] = {**Schedule().to_dict(), **cached}
+            return
+        if _usable_schedule(current):
+            return
+
+        error = _legacy_schedule_error(current) or _legacy_schedule_error(embedded)
+        legacy = embedded if _usable_schedule(embedded) else _read_schedule_json(
+            config.CACHE_FILE.with_suffix(".json.bak"), embedded=True)
+        if not _usable_schedule(legacy):
+            _state["schedule"] = {**current, **error}
+            return
+
+        view = {**Schedule().to_dict(), **legacy}
+        if error:
+            view.update(stale=True, **error)
+        path = _schedule_cache_path()
+        # A separate window may complete a refresh while this one migrates.
+        with scrape_lock_ex(path.with_suffix(".lock")) as lock:
+            if lock.acquired:
+                existing = _cached_schedule()
+                if existing:
+                    view = {**Schedule().to_dict(), **existing}
+                else:
+                    store.write_json_atomic(path, view)
+        _state["schedule"] = view
+
+
+def _publish_schedule(result: Schedule) -> dict:
+    with _lock:
+        previous = _state["schedule"]
+        view = result.to_dict()
+        if not result.ready:
+            # Keep the newest usable timetable, including one another window saved.
+            cached = _cached_schedule()
+            if cached and (not _usable_schedule(previous) or cached["updated"] > previous["updated"]):
+                previous = cached
+            if _usable_schedule(previous):
+                view = {**previous, "stale": True, "error": result.error, "error_kind": result.error_kind}
+        if _usable_schedule(view) and (view != _state["schedule"] or not _schedule_cache_path().exists()):
+            store.write_json_atomic(_schedule_cache_path(), view)
+        _state["schedule"] = view
+        return dict(view)
+
+
+def _fetch_schedule(*, force: bool = False) -> Schedule:
+    """Try one read and renew the session only after an authentication error."""
     from .schedule import fetch_schedule
 
     try:
-        sch = fetch_schedule()
+        sch = fetch_schedule(renew=False)
     except Exception as e:
         log.warning("课表抓取异常：%s", e)
-        return Schedule(ready=False, error=f"{type(e).__name__}: {e}")
+        return Schedule(error="暂时无法读取课表，可以重试", error_kind="service")
 
-    if sch.ready:
+    if sch.ready or sch.error_kind != "auth":
         return sch
 
-    # ── 失败：判断是不是会话问题 ──
-    err = sch.error or ""
-    session_issue = any(k in err for k in ("token", "会话", "401", "403", "登录", "缺少", "未保存",
-    ))
-    if not session_issue:
-        return sch
-
-    log.info("课表抓取失败（%s），尝试自动续期登录态……", err)
+    log.info("课表登录态无效，尝试续期")
     try:
         from . import autologin
 
-        ok, msg = autologin.renew_schedule()
+        ok, msg, kind = autologin.renew_schedule_status(force=force)
     except Exception as e:
         log.warning("课表自动续期异常：%s", e)
-        return Schedule(ready=False, error=f"自动续期失败：{e}")
+        return Schedule(error="课表登录暂时无法恢复，可以重试", error_kind="auth")
 
     if not ok:
         log.warning("课表自动续期未成功：%s", msg)
-        # 翻译成人话，绝不出现「请运行 xxx.py」
-        if "时间" in msg or "分钟" in msg:
-            hint = "课表登录态正在恢复，稍后自动重试"
-        elif any(k in msg for k in ("没有", "缺")):
-            hint = "课表账号未配置（不影响成绩功能）"
-        else:
-            hint = "课表登录态暂时不可用，稍后自动重试"
-        return Schedule(ready=False, error=hint)
+        return Schedule(error=msg or "课表登录暂时无法恢复，可以重试", error_kind=kind or "auth")
 
     log.info("课表登录态已自动续期，重新抓取")
     try:
-        return fetch_schedule()
+        return fetch_schedule(renew=False)
     except Exception as e:
         log.warning("续期后抓取课表仍失败：%s", e)
-        return Schedule(ready=False, error=f"{type(e).__name__}: {e}")
+        return Schedule(error="登录后暂时无法读取课表，可以重试", error_kind="service")
+
+
+def _refresh_schedule(*, force: bool = False) -> dict:
+    global _schedule_last_forced
+    waiting = not _schedule_lock.acquire(blocking=False)
+    if waiting:
+        _schedule_lock.acquire()
+    try:
+        if waiting:
+            previous = _schedule_view()
+            if not force or _schedule_last_forced or previous.get("error_kind") != "auth":
+                return previous
+        with scrape_lock_ex(_schedule_cache_path().with_suffix(".lock")) as lock:
+            if not lock.acquired:
+                error = "本地课表缓存暂时不可用" if lock.last_error else "另一窗口正在读取课表"
+                view = _schedule_view()
+                return {**view, "stale": bool(view.get("ready")), "error": error, "error_kind": "service"}
+            view = _publish_schedule(_fetch_schedule(force=force))
+            _schedule_last_forced = force
+            return view
+    finally:
+        _schedule_lock.release()
+
+
+def retry_schedule_sync() -> dict:
+    """Refresh only the timetable; ready and fresh means the read succeeded."""
+    return _refresh_schedule(force=True)
 
 
 def refresh_schedule_only() -> None:
     """只刷新课表（后台线程）。"""
-    def _work() -> None:
-        sch = _fetch_schedule()
-        _set(schedule=sch.to_dict())
-    threading.Thread(target=_work, daemon=True).start()
+    threading.Thread(target=_refresh_schedule, daemon=True).start()
 
 
 # ==================== 自动刷新 ====================

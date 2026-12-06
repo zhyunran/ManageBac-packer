@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import subprocess
 import time
 import urllib.error
@@ -51,54 +50,34 @@ def find_edge() -> Path | None:
 
 
 def find_webview2() -> Path | None:
-    """定位 WebView2 运行时（界面渲染用的 msedgewebview2.exe）。
-
-    ★ WebView2 与 Edge 浏览器是**两个独立组件**：企业机器上完全可能
-      「有 WebView2 没有 Edge」—— 此时界面照常打开、不报任何错，
-      但跳转与 Teams/EC 全部失灵。所以要分开检测。
-    """
-    for base in (os.environ.get("PROGRAMFILES(X86)"),
-                 os.environ.get("PROGRAMFILES"),
-                 os.environ.get("LOCALAPPDATA")):
-        if not base:
-            continue
-        p = (Path(base) / "Microsoft" / "EdgeWebView" / "Application"
-             / "msedgewebview2.exe")
-        try:
-            if p.is_file():
-                return p
-        except OSError:
-            continue
-    #  注册表登记的 WebView2 版本目录（pv 值）
+    """定位已登记的 Evergreen WebView2 Runtime，与采集浏览器分开检测。"""
+    client = r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    local = os.environ.get("LOCALAPPDATA")
+    machine = (os.environ.get("PROGRAMFILES(X86)"),
+               os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMW6432"))
     try:
         import winreg
-        for root, sub in (
-            (winreg.HKEY_LOCAL_MACHINE,
-             r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients"
-             r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
-            (winreg.HKEY_LOCAL_MACHINE,
-             r"SOFTWARE\Microsoft\EdgeUpdate\Clients"
-             r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
-            (winreg.HKEY_CURRENT_USER,
-             r"SOFTWARE\Microsoft\EdgeUpdate\Clients"
-             r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
-        ):
-            try:
-                with winreg.OpenKey(root, sub) as k:
-                    pv, _ = winreg.QueryValueEx(k, "pv")
-                if pv:
-                    for base in (os.environ.get("PROGRAMFILES(X86)"),
-                                 os.environ.get("PROGRAMFILES")):
-                        if not base:
-                            continue
-                        p = (Path(base) / "Microsoft" / "EdgeWebView"
-                             / "Application" / str(pv) / "msedgewebview2.exe")
-                        if p.is_file():
-                            return p
-            except OSError:
+    except ImportError:
+        return None
+    for root, sub, bases in (
+        (winreg.HKEY_CURRENT_USER, rf"SOFTWARE\{client}", (local,)),
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\WOW6432Node\{client}", machine),
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\{client}", machine),
+    ):
+        try:
+            with winreg.OpenKey(root, sub) as key:
+                pv, _ = winreg.QueryValueEx(key, "pv")
+            version = str(pv or "").strip()
+            parts = version.split(".")
+            if len(parts) != 4 or not all(part.isdecimal() for part in parts) or not any(map(int, parts)):
                 continue
-    except Exception as e:
-        log.debug("读注册表找 WebView2 失败：%s", e)
+            for base in filter(None, bases):
+                suffix = Path("Microsoft") / "EdgeWebView" / "Application"
+                exe = Path(base) / suffix / version / "msedgewebview2.exe"
+                if exe.is_file():
+                    return exe
+        except OSError:
+            continue
     return None
 
 
@@ -131,15 +110,12 @@ def browser_health(profile_dir: Path | None = None) -> dict:
     from . import browser as _browser
     bname = _browser.display_name(exe)
 
-    if not missing:
-        msg = f"浏览器依赖正常（{bname}）"
-    elif "browser" in missing:
-        #  缺浏览器的影响远不止「跳转」——必须说清楚，且不再点名 Edge
-        msg = ("没找到任何 Chromium 内核浏览器（Edge / Chrome / Brave / Chromium）："
-               "点击跳转、Teams、EC 名单、附件下载都会不可用（界面仍可打开）。"
-               "装其中任意一个即可，也可用 config.BROWSER / 环境变量 MBPK_BROWSER 指定")
-    else:
-        msg = "没找到 WebView2 运行时装（界面渲染需要它）"
+    problems = []
+    if not wv2:
+        problems.append("界面需要 Microsoft WebView2 Runtime，请先安装该运行时")
+    if not exe:
+        problems.append("Teams、EC 名单和附件下载需要 Edge、Chrome、Brave 或 Chromium")
+    msg = "。".join(problems) if problems else f"浏览器依赖正常（{bname}）"
 
     return {
         "ok": not missing,
@@ -194,6 +170,7 @@ def launch_edge(profile_dir: Path,
     headless: bool = False,
     url: str | None = None,
     debug_port: bool = True,
+    *, close_stale: bool = True,
 ) -> subprocess.Popen:
     """启动一个**真实的** Edge 进程（无任何自动化开关）。
 
@@ -202,7 +179,7 @@ def launch_edge(profile_dir: Path,
     """
     exe = find_edge()
     if exe is None:
-        raise FileNotFoundError("未找到 msedge.exe，请确认已安装 Microsoft Edge")
+        raise FileNotFoundError("未找到可用的 Chromium 浏览器，请安装 Edge、Chrome、Brave 或 Chromium")
 
     profile_dir.mkdir(parents=True, exist_ok=True)
 
@@ -213,7 +190,7 @@ def launch_edge(profile_dir: Path,
     #    写不出来 → 「等待 Edge 调试端口超时」。
     #    close_profile_browser 只认本 profile 的命令行，
     #    用户日常在用的 Edge 不受影响。
-    if not is_edge_running(profile_dir):
+    if close_stale and not is_edge_running(profile_dir):
         try:
             from app import cdp
             if cdp.list_profile_pids(profile_dir):
@@ -222,11 +199,11 @@ def launch_edge(profile_dir: Path,
         except Exception as e:
             log.debug("清旧实例失败（不挡启动）：%s", e)
 
-    # 清掉上一次可能残留的端口文件，避免误判
-    try:
-        _port_file(profile_dir).unlink(missing_ok=True)
-    except OSError:
-        pass
+        try:
+            # 只清理已确认失效的端口，复用正在运行的浏览器必须保留它。
+            _port_file(profile_dir).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     flags: list[str] = [
         f"--user-data-dir={profile_dir}",

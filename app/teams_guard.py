@@ -262,12 +262,17 @@ JS_DISMISS = r"""
 """
 
 
-def dismiss_popups(page, tries: int = 1) -> list[str]:
-    """在页面里点掉能点掉的横幅 / 弹层。返回动作记录（供日志）。"""
+def dismiss_popups(page, tries: int = 1, *, deadline: float | None = None) -> list[str]:
+    """在页面里点掉能点掉的横幅或弹层。"""
+    if deadline is None:
+        deadline = time.monotonic() + 2.0
     out: list[str] = []
     for _ in range(tries):
+        timeout = min(1.0, deadline - time.monotonic())
+        if timeout <= 0:
+            break
         try:
-            r = page.eval(JS_DISMISS)
+            r = page.eval(JS_DISMISS, timeout=timeout)
         except Exception:
             break
         if isinstance(r, list) and r:
@@ -278,79 +283,46 @@ def dismiss_popups(page, tries: int = 1) -> list[str]:
 
 
 def recover_from_launcher(page, home_url: str = "https://teams.cloud.microsoft/",
-                          quiet: bool = False) -> bool:
-    """如果当前是「打开桌面版」中转页，退回网页版。
+                          quiet: bool = False, *, deadline: float | None = None,
+                          fallback_home: bool = True) -> bool:
+    """发起一次网页版跳转，由调用方等待目标内容出现。"""
+    if deadline is None:
+        deadline = time.monotonic() + 4.0
 
-    ★★ 中转页长这样（实测）：
-        https://teams.cloud.microsoft/dl/launcher/launcher.html?url=%2F_%23%2Fl%2Fchannel%2F...
-        标题「加入对话」，上面有：
-            #downloadDesktopClient       「下载 Windows 应用」（别点）
-            #openTeamsClientInBrowser    「改用 Web 应用」    ← 点这个
-            #tryProtocolLaunchTeamsCl    「立即启用」（= 唤起桌面版，别点）
-        外加一个 0x0 的 iframe，src 是 ``msteams:/l/channel/...``
-        —— 这个 iframe 是「是否打开 Teams 桌面版」系统弹窗的元凶。
+    def remaining(cap=1.0):
+        return min(cap, deadline - time.monotonic())
 
-    ★ 为什么点按钮比直接导航好：
-        直接 goto 首页会把「本来想去的那个频道」丢掉；
-        点「改用 Web 应用」则保留频道上下文，直接落到目标频道。
-        实测：点完之后左侧「常规」被正确选中。
-    """
     try:
-        url = page.eval("location.href") or ""
-        title = page.eval("document.title") or ""
+        state = page.eval("({url: location.href, title: document.title})", timeout=remaining())
     except Exception:
         return False
-    if not looks_like_launcher(str(url), str(title)):
+    if not isinstance(state, dict) or not looks_like_launcher(state.get("url"), state.get("title")):
         return False
-
     if not quiet:
-        log.info("检测到「打开桌面版」中转页，改走网页版")
+        log.info("检测到 Teams 桌面版中转，尝试使用网页版")
+    if remaining() > 0:
+        try:
+            result = page.eval(JS_USE_WEB, timeout=remaining())
+            if isinstance(result, dict) and result.get("ok"):
+                return True
+        except Exception:
+            log.debug("Teams 网页版入口跳转失败", exc_info=True)
 
-    #  ① 首选：点「改用 Web 应用」（保留频道上下文）
-    try:
-        r = page.eval(JS_USE_WEB)
-        if isinstance(r, dict) and r.get("ok"):
-            if not quiet:
-                log.info("已点「改用 Web 应用」（顺手清掉 %s 个 msteams iframe）",
-                         r.get("killedFrames", 0))
-            #  等主界面起来
-            for _ in range(20):
-                time.sleep(1.2)
-                try:
-                    n = page.eval(
-                        "document.querySelectorAll("
-                        "'[data-tid=\"channel-list-item\"],"
-                        "[data-tid$=\"-team-card\"],"
-                        "[data-tid=\"message-pane-body\"]').length") or 0
-                except Exception:
-                    n = 0
-                if n > 0:
-                    return True
-            return True                       # 点成功了，只是还没渲染完
-    except Exception as e:
-        log.debug("点「改用 Web 应用」失败：%s", e)
-
-    #  ② 兜底：回首页
-    try:
-        page.goto(home_url, timeout=40000)
-    except Exception as e:
-        log.debug("退回网页版失败：%s", e)
+    timeout = remaining(2.0)
+    if not fallback_home or timeout <= 0:
         return False
-    time.sleep(2.5)
     try:
-        dismiss_popups(page)
+        page.goto(home_url, wait_until="none", timeout=max(1, int(timeout * 1000)))
+        return True
     except Exception:
-        pass
-    return True
+        log.debug("Teams 中转页返回失败", exc_info=True)
+        return False
 
 
 def guard(page, home_url: str = "https://teams.cloud.microsoft/",
-          quiet: bool = False) -> dict:
-    """一次完整清场：先看有没有中转页，再点横幅。
-
-    读数据前后各调一次即可，开销很小（一次 eval）。
-    """
-    rec = {"recovered": False, "dismissed": []}
-    rec["recovered"] = recover_from_launcher(page, home_url, quiet=quiet)
-    rec["dismissed"] = dismiss_popups(page)
-    return rec
+          quiet: bool = False, *, deadline: float | None = None) -> dict:
+    """在同一时限内处理 Teams 中转页和横幅。"""
+    if deadline is None:
+        deadline = time.monotonic() + 4.0
+    recovered = recover_from_launcher(page, home_url, quiet=quiet, deadline=deadline)
+    return {"recovered": recovered, "dismissed": dismiss_popups(page, deadline=deadline)}

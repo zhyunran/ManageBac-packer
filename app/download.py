@@ -9,8 +9,7 @@
        文件：  https://...s3.cn-north-1.amazonaws.com.cn/...   ← 直链
        例：Introduction_Class_-_IDS10.pptx
 
-下载通过**浏览器会话**进行（复用已登录的 Cookie），
-因此不需要额外的鉴权处理。
+下载通过 HTTP 进行，站点请求复用已登录的会话。
 """
 from __future__ import annotations
 
@@ -19,7 +18,9 @@ import json
 import logging
 import re
 import time
-from datetime import datetime
+import urllib.error
+import urllib.request
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -27,8 +28,7 @@ from . import cdp, config
 
 log = logging.getLogger(__name__)
 
-# 下载默认保存位置：桌面下的「ManageBac 资料」文件夹
-DESKTOP_NAME = "ManageBac 资料"
+DESKTOP_NAME = "学校资料"
 
 _SAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -58,6 +58,27 @@ def _cleanup(tmp: Path) -> None:
         log.debug("清理未完成文件失败：%s（%s）", tmp, e)
 
 
+def _origin(url: str) -> tuple:
+    parts = urlparse(url)
+    return parts.scheme, parts.hostname, parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+
+
+def is_school_url(url: str) -> bool:
+    return _origin(url) == _origin(config.BASE_URL)
+
+
+class _DownloadRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).scheme not in {"http", "https"}:
+            raise ValueError("下载重定向地址无效")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and _origin(req.full_url) == _origin(newurl):
+            cookie = req.get_header("Cookie")
+            if cookie:
+                redirected.add_unredirected_header("Cookie", cookie)
+        return redirected
+
+
 def _opener() -> urllib.request.OpenerDirector:
     """下载用的 opener：与 httpclient 一致，默认不走系统代理。
 
@@ -65,7 +86,7 @@ def _opener() -> urllib.request.OpenerDirector:
       urllib 的默认 opener 会把请求送去那个死端口。
     """
     from . import httpclient as _hc
-    return urllib.request.build_opener(_hc.no_proxy_handler())
+    return urllib.request.build_opener(_hc.no_proxy_handler(), _DownloadRedirect())
 
 
 def desktop_dir() -> Path:
@@ -85,6 +106,22 @@ def desktop_dir() -> Path:
 
 def download_root() -> Path:
     return desktop_dir() / DESKTOP_NAME
+
+
+def materials_root(course: str = "") -> Path:
+    root = download_root() / "资料"
+    return root / safe_name(course) if course else root
+
+
+def assignment_root(tid: str = "", title: str = "") -> Path:
+    root = download_root() / "作业"
+    if not str(tid).isdigit():
+        return root / safe_name(title)[:60] if title else root
+    return root / (f"{safe_name(title)[:60].rstrip(' .')} ({tid})" if title else f"作业 {tid}")
+
+
+def ec_download_root() -> Path:
+    return download_root() / "Teams 附件" / "English Corner"
 
 
 def safe_name(name: str, fallback: str = "file") -> str:
@@ -175,187 +212,108 @@ def browser_cookies() -> dict[str, str]:
         session.close()
 
 
-def download_direct(url: str, dest: Path, cookies: dict[str, str] | None = None,
-                    timeout: int = 180) -> dict:
-    """从 Python 直连下载（带 Cookie），自动跟随重定向。
+class _IncompleteDownload(Exception):
+    pass
 
-    相比浏览器内 fetch，直连不受 CORS 限制，
-    因此能处理 ``/attachments/...`` 这类跨域重定向的下载链接。
 
-    三点改进（针对「重复下载 203 MB」那次的教训）：
-      ① **边下边报进度**：以前是 ``r.read()`` 一次性读完，界面拿不到任何进度，
-         用户以为没成功就又点了一次，于是同一份 203 MB 的文件被下了两遍
-         （实测两份 SHA256 完全相同）。
-      ② **同大小就跳过**：目标已存在且字节数与远端一致时不重复下载；
-         大小不同才覆盖。以前是发现同名就默默改名成 ``(1)``，越下越多。
-      ③ **原子落盘**：先写 ``.part`` 再改名，中途失败不会留下半截文件
-         被当成完整文件（那份 ``(1)`` 副本就是这么来的）。
-    """
-    import urllib.error
-    import urllib.request
-
+def download_one(url: str, dest: Path, cookies: dict[str, str] | None = None, *,
+                 timeout: int = 30) -> dict:
+    """跟随附件重定向，核对并完成落盘。临时连接失败时再试一次。"""
     progress = _progress()
     dest = Path(dest)
-
-    #  ★ 自己没会话就自己开一个。
-    #    本函数只负责「参与」进度；正常路径由 download_one / download_all 开会话，
-    #    但万一有别的调用方直接调它，也要能看到进度（否则界面又是一片空白）。
-    #    begin() 已有会话时返回 False，所以这里不会把批量的进度打乱。
     owner = progress.begin(1)
-
     if not progress.claim(dest):
-        log.info("跳过重复请求（正在下载）：%s", dest.name)
         if owner:
-            progress.end()
-        return {"ok": False, "busy": True,
-                "error": "这个文件正在下载中，请等它完成"}
-
-    req = urllib.request.Request(url, headers={
-        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                       "AppleWebKit/537.36 (KHTML, like Gecko) "
-                       "Chrome/153.0.0.0 Safari/537.36 Edg/153.0.0.0"),
-        "Accept": "*/*",
-        "Referer": f"{config.BASE_URL}/student/home",
-    })
-    if cookies:
-        req.add_header("Cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()))
+            progress.end(ok=False)
+        return {"ok": False, "busy": True, "error": "这个文件正在下载中，请等它完成"}
 
     tmp = dest.with_name(dest.name + ".part")
-    t0 = time.monotonic()
+    ok = False
+    began_file = False
+    error = ""
+    started = time.monotonic()
     try:
-        with _opener().open(req, timeout=timeout) as r:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                           "AppleWebKit/537.36 (KHTML, like Gecko) "
+                           "Chrome/153.0.0.0 Safari/537.36 Edg/153.0.0.0"),
+            "Accept": "*/*",
+        })
+        if is_school_url(url):
+            req.add_header("Referer", f"{config.BASE_URL}/student/home")
+            if cookies:
+                req.add_unredirected_header("Cookie", "; ".join(f"{key}={value}" for key, value in cookies.items()))
+        if req.type not in {"http", "https"}:
+            raise ValueError("下载地址无效")
+
+        opener = _opener()
+        for attempt in range(2):
             try:
-                total = int(r.headers.get("Content-Length") or 0)
-            except (TypeError, ValueError):
-                total = 0
-
-            #  ② 已存在且大小一致 → 跳过，不浪费流量
-            if total > 0 and dest.exists():
-                try:
-                    if dest.stat().st_size == total:
-                        progress.note_skipped()
-                        log.info("已存在且大小一致，跳过：%s（%s）",
-                                 dest.name, _human(total))
-                        return {"ok": True, "path": str(dest), "size": total,
-                                "skipped": True}
-                except OSError:
-                    pass
-
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            progress.file_begin(dest.name, size=total)
-
-            done = 0
-            with tmp.open("wb") as f:
-                while True:
-                    chunk = r.read(64 * 1024)      # 64 KB 一块，够细也够快
-                    if not chunk:
+                with opener.open(req, timeout=timeout) as response:
+                    content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    if content_type in {"text/html", "application/xhtml+xml"} and dest.suffix.lower() not in {".html", ".htm"}:
+                        error = "文件地址返回了网页，可能需要重新登录 ManageBac"
                         break
-                    f.write(chunk)
-                    done += len(chunk)
-                    progress.add(len(chunk))
+                    try:
+                        total = int(response.headers.get("Content-Length") or 0)
+                    except (TypeError, ValueError):
+                        total = 0
 
-        #  ③ 原子改名
-        tmp.replace(dest)
+                    if total > 0 and dest.is_file() and dest.stat().st_size == total:
+                        progress.note_skipped()
+                        ok = True
+                        return {"ok": True, "path": str(dest), "size": total, "skipped": True}
 
-        dur = max(0.001, time.monotonic() - t0)
-        log.info("下载完成：%s（%s，用时 %.1f 秒，%.1f MB/s）",
-                 dest.name, _human(done), dur, done / dur / 1024 / 1024)
-        return {"ok": True, "path": str(dest), "size": done}
-    except urllib.error.HTTPError as e:
-        progress.note_failed()
-        log.warning("下载失败（HTTP %s）：%s", e.code, dest.name)
-        _cleanup(tmp)
-        return {"ok": False, "error": f"HTTP {e.code}"}
-    except Exception as e:
-        progress.note_failed()
-        log.warning("下载失败（%s）：%s —— %s", type(e).__name__, dest.name, e)
-        _cleanup(tmp)
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    progress.file_begin(dest.name, size=total, advance=not began_file)
+                    began_file = True
+                    done = 0
+                    with tmp.open("wb") as stream:
+                        while chunk := response.read(64 * 1024):
+                            stream.write(chunk)
+                            done += len(chunk)
+                            progress.add(len(chunk))
+                    if done == 0 or (total > 0 and done != total):
+                        raise _IncompleteDownload()
+
+                tmp.replace(dest)
+                ok = True
+                elapsed = max(0.001, time.monotonic() - started)
+                log.info("下载完成：%s（%s，用时 %.1f 秒）", dest.name, _human(done), elapsed)
+                return {"ok": True, "path": str(dest), "size": done}
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if exc.code in {401, 403}:
+                    error = f"附件访问被拒绝（HTTP {exc.code}），请检查 ManageBac 登录状态和文件权限"
+                else:
+                    error = f"附件服务器返回 HTTP {exc.code}"
+                if exc.code not in {502, 503, 504}:
+                    break
+            except (ConnectionError, TimeoutError, IncompleteRead, _IncompleteDownload):
+                error = "与附件服务器的连接中断，文件未下载完整"
+            except urllib.error.URLError as exc:
+                error = "暂时无法连接附件服务器"
+                if not isinstance(exc.reason, (ConnectionError, TimeoutError)):
+                    break
+            if attempt == 0:
+                _cleanup(tmp)
+                log.info("附件第一次下载未完成，正在重试：%s", dest.name)
+    except Exception as exc:
+        error = "下载未完成，请检查下载目录或稍后重试"
+        log.warning("下载失败（%s）：%s —— %s", type(exc).__name__, dest.name, exc)
     finally:
+        if not ok:
+            _cleanup(tmp)
+            progress.note_failed()
         progress.release(dest)
         if owner:
-            st = progress.snapshot()
-            progress.end(ok=st.get("failed", 0) == 0)
+            progress.end(ok=ok, error=error if not ok else "")
+
+    log.warning("下载失败：%s（%s）", dest.name, error)
+    return {"ok": False, "error": error}
 
 
-def download_via_browser(url: str, dest: Path, timeout_ms: int = 120000) -> dict:
-    """用页面自身发起请求下载（带登录 Cookie），内容 base64 回收。
-
-    适合：同源资源。跨域重定向请改用 download_direct()。
-    """
-    import json
-
-    session = cdp.Session(headless=True)
-    try:
-        session.open()
-        page = session.page()
-        page.goto(f"{config.BASE_URL}/student/home")
-        page.wait_for_timeout(800)
-
-        js = """
-        (async () => {
-          try {
-            const r = await fetch(%s, {credentials: 'include'});
-            if (!r.ok) return JSON.stringify({ok:false, status:r.status});
-            const buf = await r.arrayBuffer();
-            const bytes = new Uint8Array(buf);
-            let bin = '';
-            const CH = 0x8000;
-            for (let i = 0; i < bytes.length; i += CH) {
-              bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
-            }
-            return JSON.stringify({ok:true, status:r.status, b64: btoa(bin),
-                                   size: bytes.length});
-          } catch (e) {
-            return JSON.stringify({ok:false, error: String(e)});
-          }
-        })()
-        """ % json.dumps(url)
-
-        raw = page.eval(js, await_promise=True)
-        res = json.loads(raw) if raw else {"ok": False, "error": "无返回"}
-
-        if not res.get("ok"):
-            return {"ok": False, "error": res.get("error") or f"HTTP {res.get('status')}"}
-
-        data = base64.b64decode(res["b64"])
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        return {"ok": True, "path": str(dest), "size": len(data)}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-    finally:
-        session.close()
-
-
-def download_one(url: str, dest: Path,
-                 cookies: dict[str, str] | None = None) -> dict:
-    """统一入口：先直连，失败再退回浏览器内 fetch。
-
-    进度会话在这里按需开启：单独调用时由它管首尾；被 download_all 包着调用时
-    begin() 会返回 False（说明批量已经开了），这里就**不**去 end()，
-    免得把整批的进度提前结掉。
-    """
-    progress = _progress()
-    owner = progress.begin(1)
-    try:
-        r = download_direct(url, dest, cookies)
-        if r.get("ok"):
-            return r
-        if r.get("busy"):
-            return r                    # 正在下同一个文件，不重复起
-        # 直连失败（如需要特定会话头）→ 退回浏览器方式
-        progress.file_begin(Path(dest).name, size=0)   # 浏览器方式无进度可报
-        r2 = download_via_browser(url, dest)
-        if r2.get("ok"):
-            return r2
-        return {"ok": False, "error": f"{r.get('error')} / {r2.get('error')}"}
-    finally:
-        if owner:
-            progress.end()
-
-
-def download_all(items: list[dict], subdir: str = "") -> list[dict]:
+def download_all(items: list[dict], dest_dir: Path) -> list[dict]:
     """批量下载（自动读取 Cookie，复用同一会话）。
 
     整批共用一个进度会话：界面上会显示「(3/8) 文件名 · 45% · 1.2 MB/s · 剩余 8 秒」。
@@ -363,16 +321,12 @@ def download_all(items: list[dict], subdir: str = "") -> list[dict]:
     progress = _progress()
     todo = [it for it in items if (it.get("url") or "").strip()]
     owner = progress.begin(len(todo))
-    root = download_root()
-    if subdir:
-        root = root / safe_name(subdir)
-    root.mkdir(parents=True, exist_ok=True)
-
-    cookies = browser_cookies()
     results: list[dict] = []
     used: set[str] = set()
 
     try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        cookies = browser_cookies()
         for it in items:
             url = (it.get("url") or "").strip()
             if not url:
@@ -387,7 +341,7 @@ def download_all(items: list[dict], subdir: str = "") -> list[dict]:
                 i += 1
             used.add(cand.lower())
 
-            dest = root / cand
+            dest = dest_dir / cand
             results.append({"name": cand, **download_one(url, dest, cookies)})
     finally:
         if owner:
@@ -508,22 +462,21 @@ def task_attachments(cid: str, tid: str) -> list[dict]:
 def download_task(cid: str, tid: str, title: str = "") -> dict:
     """下载某个任务的**全部附件**（供 UI 一键调用）。
 
-    保存到：桌面\\ManageBac 资料\\<课程/任务名>\\
+    保存到桌面「学校资料」的「作业」。
     """
     items = task_attachments(cid, tid)
     if not items:
         return {"ok": False, "error": "该任务没有附件", "count": 0,
                 "files": []}
 
-    sub = safe_name(title)[:60] if title else f"task_{tid}"
-    results = download_all(items, subdir=sub)
+    folder = assignment_root(tid, title)
+    results = download_all(items, dest_dir=folder)
     ok_n = sum(1 for r in results if r["ok"])
-    folder = str((download_root() / sub).resolve()) if sub else str(download_root())
     return {
         "ok": ok_n > 0,
         "count": ok_n,
         "total": len(results),
-        "folder": folder,
+        "folder": str(folder.resolve()),
         "files": [{"name": r["name"], "ok": r["ok"], "size": r.get("size"),
                    "error": r.get("error")} for r in results],
     }
@@ -534,14 +487,14 @@ def download_files(cid: str, cid_name: str = "") -> dict:
     items = [x for x in list_files(cid) if x.get("kind") == "file"]
     if not items:
         return {"ok": False, "error": "Files 里没有可下载的文件", "count": 0}
-    sub = safe_name(cid_name)[:60] if cid_name else f"class_{cid}"
-    results = download_all(items, subdir=sub)
+    folder = materials_root(cid_name or f"class_{cid}")
+    results = download_all(items, dest_dir=folder)
     ok_n = sum(1 for r in results if r["ok"])
     return {
         "ok": ok_n > 0,
         "count": ok_n,
         "total": len(results),
-        "folder": str((download_root() / sub).resolve()),
+        "folder": str(folder.resolve()),
         "files": [{"name": r["name"], "ok": r["ok"], "size": r.get("size"),
                    "error": r.get("error")} for r in results],
     }

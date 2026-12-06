@@ -47,12 +47,11 @@ import json
 import logging
 import re
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import unquote
 
-from . import config
-from . import store
-from . import teams_scroll
+from . import config, store, teams, teams_scroll
 
 log = logging.getLogger(
 "teams_crawl")
@@ -65,6 +64,7 @@ log = logging.getLogger(
 import threading as _threading
 
 _CANCEL = _threading.Event()
+_CACHE_LOCK = _threading.RLock()
 
 
 def request_cancel() -> None:
@@ -148,28 +148,21 @@ CHANNEL_URL = HOME_URL + "_#/l/channel/"
 #  兼容用：中转页形式（万一将来 _# 失效，可回退到「进中转页再点按钮」）
 CHANNEL_URL_FALLBACK = HOME_URL + "l/channel/"
 
-#  单频道最多往回滚几轮
-#
-#  ★ 这个数从 14 提到 40 ——
-#    实测「3 条就撑满 1091px」的频道很常见（消息本身很长），
-#    所以要滚的轮数得按**内容**算，不能按条数算。
-#    真正什么时候停由「连续几轮没有新消息」决定（见 STAGNANT_LIMIT），
-#    这个上限只是兜底，防止某个频道无限滚。
+# 单频道常规尝试的滚动保护。达到上限属于部分读取。
 DEFAULT_SCROLL_ROUNDS = 40
 
-#  深度归档（补全历史）用的参数 —— 一次滚到最早，宁可慢
-DEEP_SCROLL_ROUNDS = 160
+# 深度归档以实际到达历史边缘或时限为准，轮数仅作为额外保护。
+DEEP_SCROLL_ROUNDS = 2048
 DEEP_CHANNEL_BUDGET_SEC = 420
 DEEP_TOTAL_BUDGET_SEC = 5400
 
-#  连续多少轮没有新消息就认为「到头了」
-STAGNANT_LIMIT = 3
-#  单频道抓取总时限（秒）—— 防止某个频道卡住整个流程
-CHANNEL_BUDGET_SEC = 120
-#  单次全量抓取总时限（秒）。
-#  17 个频道实测跑 280 秒：枚举阶段约 70 秒（要逐个进团队），
-#  取数阶段每个频道 8~20 秒（看消息多少）。
-TOTAL_BUDGET_SEC = 900
+# 日常读取的预算涵盖连接、页面就绪和读取。深度归档有独立预算。
+CHANNEL_BUDGET_SEC = 8
+TOTAL_BUDGET_SEC = 45
+CONNECT_BUDGET_SEC = 10
+HISTORY_EVIDENCE = "visible-v1"
+CATALOG_BUDGET_SEC = 25
+TEAM_CATALOG_BUDGET_SEC = 5
 
 
 # ══════════════════════════════════════════════════════════
@@ -208,126 +201,58 @@ JS_CLICK = "(el) => {" + _JS_CLICK_IMPL + "  return __click(el);\n}"
 #  JS：状态探测
 # ══════════════════════════════════════════════════════════
 
-JS_STATE = r"""
-() => {
-  //  当前选中的频道名（左侧高亮项）
-  let sel = '';
-  document.querySelectorAll('[data-tid="channel-list-item"]').forEach(el => {
-    const inner = el.querySelector('[data-tid^="channel-list-item-text-"]');
-    if (el.getAttribute('aria-selected') === 'true'
-        || el.closest('[aria-selected="true"]')) {
-      sel = inner ? inner.innerText : (el.innerText || '');
+_JS_TEAM_CARDS = r"""
+  // 新版团队卡的组标识和团队名称按钮分别承担身份与导航。
+  const __teamCards = () => {
+    const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+    const label = value => (value || '').replace(/\s+/g, ' ').trim();
+    const modern = '[data-tid="teams-grid-view"] [role="group"][aria-describedby~="team-card-aria-description"]';
+    const cards = [];
+    for (const el of document.querySelectorAll(modern)) {
+      const button = el.querySelector('button[data-testid="team-name"]');
+      const name = label(button?.innerText || button?.getAttribute('aria-label'));
+      const rawId = el.getAttribute('data-tid') || '';
+      const id = rawId.replace(/-team-card$/, '');
+      if (button && id && name && visible(button)) cards.push({id, name, rawId, el: button, modern: true});
     }
-  });
-
-  /*  团队卡数量。
-      ★ 2026-09-25 实测：旧版 `-team-card` 已不存在，
-        新版团队列表渲染在 [data-tid="app-layout-area--main"] 里，
-        行上没有稳定 tid。这里用「行数」作估算：
-        统计 main 区里「文字短、不像小标题/计数」的叶子行。
-        仍优先用旧选择器（万一回滚）。 */
-  let cards = document.querySelectorAll('[data-tid$="-team-card"]').length;
-  if (!cards) {
-    const scope = document.querySelector('[data-tid="app-layout-area--main"]');
-    if (scope) {
-      const SKIP = /^(课堂|团队|Class|Team|Teams|所有团队|加入或创建团队)$/i;
-      const COUNT = /^\d+\s*(teams?|个团队)$/i;
-      const seen = new Set();
-      scope.querySelectorAll('*').forEach(el => {
-        if (el.children.length > 2) return;
-        const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
-        if (!t || t.length > 80) return;
-        if (SKIP.test(t) || COUNT.test(t)) return;
-        seen.add(t);
-      });
-      cards = seen.size;
+    if (cards.length) return cards;
+    for (const el of document.querySelectorAll('[data-tid$="-team-card"]')) {
+      const id = (el.getAttribute('data-tid') || '').replace(/-team-card$/, '');
+      const title = el.querySelector('[data-tid="team-name"],h2,h3');
+      const name = label(title?.innerText || el.getAttribute('aria-label') || el.innerText);
+      if (id && visible(el)) cards.push({id, name, el});
     }
-  }
-
-  return {
-    url: location.href.slice(0, 130),
-    title: (document.title || '').slice(0, 90),
-    launcher: location.href.indexOf('launcher') >= 0,
-    cards: cards,
-    chans: document.querySelectorAll('[data-tid="channel-list-item"]').length,
-    msgs: document.querySelectorAll('[data-tid="channel-pane-message"]').length,
-    pane: !!document.querySelector('[data-tid="message-pane-body"]'),
-    empty: !!document.querySelector('[data-tid="channel-empty-state"]'),
-    selected: (sel || '').trim(),
+    return cards;
   };
+"""
+
+JS_STATE = "() => {" + _JS_TEAM_CARDS + r"""
+  const single = document.querySelector('#single-team-shown-channels,#single-team-hidden-channels');
+  const list = single?.parentElement
+    || document.querySelector('[data-tid="channel-list"],[data-tid="team-channel-list"]')
+    || document;
+  const channels = [...list.querySelectorAll('[data-tid^="channel-list-item-text-"],'
+    + '[data-channel-id],a[href*="/l/channel/"]')].filter(el => el.getClientRects().length > 0);
+  return {cards: __teamCards().length, chans: channels.length, single: !!single?.getClientRects().length};
 }
 """
 
-#  ★★ 2026-09-25 实测：Teams 改版后 `[data-tid$="-team-card"]` **已经不存在**。
-#     现在团队列表渲染在 `[data-tid="app-layout-area--main"]` 里，
-#     结构是「小标题（课堂 / 团队）+ 若干行」，行上只有文字，
-#     没有稳定的 data-tid。所以这里改成：
-#       ① 先试旧选择器（万一回滚了）
-#       ② 没有就按新结构读：把 main 区按行切开，
-#          取「有文字、不像小标题、不像计数」的行。
-JS_TEAMS = r"""
-() => {
-  const out = [];
-  /*  ① 旧版：带 -team-card 的卡片 */
-  document.querySelectorAll('[data-tid$="-team-card"]').forEach(el => {
-    const id = (el.getAttribute('data-tid') || '').replace('-team-card', '');
-    const name = (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-    if (id && name) out.push({id: id, name: name});
-  });
-  if (out.length) return out;
-
-  /*  ② 新版：main 区里的行 */
-  const scope = document.querySelector('[data-tid="app-layout-area--main"]');
-  if (!scope) return out;
-  const SKIP = /^(课堂|团队|Class|Team|Teams|加入或创建团队|所有团队|隐藏频道)$/i;
-  const COUNT = /^\d+\s*(teams?|个团队)$/i;
-  /*  行 = 叶子节点且文字短，或者带 role 的可点项 */
-  const seen = new Set();
-  scope.querySelectorAll('*').forEach(el => {
-    if (el.children.length > 2) return;
-    const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
-    if (!t || t.length > 80) return;
-    if (SKIP.test(t) || COUNT.test(t)) return;
-    /*  只要最内层那个（避免父子重复） */
-    if (el.querySelector('*') && el.innerText.trim() === t &&
-        el.children.length === 1 && el.firstElementChild.innerText.trim() === t) return;
-    if (seen.has(t)) return;
-    seen.add(t);
-    /*  id 用名字兜底（新版拿不到 id；调用方会按名字找） */
-    out.push({id: '', name: t});
-  });
-  return out;
+JS_TEAMS = "() => {" + _JS_TEAM_CARDS + r"""
+  return __teamCards().map(({id, name}) => ({id, name}));
 }
 """
 
-#  ★ 点开团队：新版没有 id 可依，改成**按名字点**（调用方优先传名字）。
-#     旧版仍支持传 id。
-JS_OPEN_TEAM = "(key) => {" + _JS_CLICK_IMPL + r"""
-  const k = String(key || '').toLowerCase();
-  /*  ① 旧版：按 id 找卡片 */
-  if (k && k.length > 20) {
-    const el = document.querySelector(`[data-tid="${key}-team-card"]`);
-    if (el) return __click(el);
+JS_OPEN_TEAM = "(key) => {" + _JS_TEAM_CARDS + _JS_CLICK_IMPL + r"""
+  if (!key) return false;
+  const card = __teamCards().find(({id, rawId}) => id === key || rawId === key);
+  if (card?.modern) {
+    card.el.scrollIntoView({block: 'nearest'});
+    card.el.click();
+    return true;
   }
-  /*  ② 新版：在 main 区按名字找最内层可点元素 */
-  const scope = document.querySelector('[data-tid="app-layout-area--main"]')
-             || document.body;
-  const cands = [...scope.querySelectorAll('*')].filter(el => {
-    const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
-    return t.toLowerCase() === k && el.children.length <= 3;
-  });
-  if (!cands.length) {
-    /*  退一步：包含匹配（团队名可能带后缀） */
-    const loose = [...scope.querySelectorAll('*')].filter(el => {
-      const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
-      return t.toLowerCase().includes(k) && t.length < 90 && el.children.length <= 3;
-    });
-    if (!loose.length) return false;
-    return __click(loose[loose.length - 1]);
-  }
-  /*  取最深那个（最内层的可点元素） */
-  return __click(cands[cands.length - 1]);
-}"""
+  return __click(card?.el);
+}
+"""
 
 #  回到「所有团队」列表。
 #  ★ 实测：直接 goto 同一域名**不会**重置 SPA 状态，
@@ -335,30 +260,105 @@ JS_OPEN_TEAM = "(key) => {" + _JS_CLICK_IMPL + r"""
 #  ★ 2026-09-25 实测：新版把字号/位置改了，x < 260 这个门槛太紧，
 #    而且按钮文字可能是「所有团队」或「所有 Teams」。放宽到 340。
 JS_BACK_TO_TEAMS = "() => {" + _JS_CLICK_IMPL + r"""
+  const allTeams = /^(?:(?:查看|返回到)?(?:所有|全部)\s*(?:团队|teams)(?:和频道|与频道)?|see all (?:your )?teams(?: and channels)?|back to all teams|all teams)$/i;
   const found = [...document.querySelectorAll('button,a,[role="button"]')].find(x => {
-    const r = x.getBoundingClientRect();
-    const t = (x.innerText || '').replace(/\s+/g, '');
-    return r.width > 40 && r.height > 14 && r.x < 340
-        && (t.includes('所有团队') || t.includes('所有Teams'));
+    return x.getClientRects().length > 0 && !x.closest('[data-tid="message-pane-body"]') &&
+      [x.getAttribute('aria-label'), x.innerText].some(label =>
+        allTeams.test((label || '').replace(/\s+/g, ' ').trim()));
   });
   if (!found) return {how: 'none', ok: false};
   return {how: 'all-teams-btn', ok: __click(found)};
 }"""
 
-JS_CHANNELS = r"""
-() => [...document.querySelectorAll('[data-tid="channel-list-item"]')]
-  .map(el => {
-    const inner = el.querySelector('[data-tid^="channel-list-item-text-"]');
-    const id = inner
-      ? (inner.getAttribute('data-tid') || '').replace('channel-list-item-text-', '')
-      : '';
-    return {
-      id: id,
-      name: (inner ? inner.innerText : el.innerText || '').trim(),
-      h: Math.round(el.getBoundingClientRect().height),
-    };
-  })
-  .filter(c => c.id && c.h > 6 && c.name)
+JS_CHANNEL_CATALOG = r"""
+({action, sidebar, teamId}) => {
+  const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+  const clean = text => (text || '').replace(/\s+/g, ' ').trim();
+  const singleHeadings = [...document.querySelectorAll(
+    '#single-team-shown-channels[role="treeitem"],#single-team-hidden-channels[role="treeitem"]'
+  )].filter(visible);
+  const singleList = singleHeadings[0]?.parentElement;
+  const collapsed = singleHeadings.filter(el => el.getAttribute('aria-expanded') === 'false');
+  const channelSelector = '[data-tid^="channel-list-item-text-"], a[href*="/l/channel/"],[data-channel-id]';
+  const list = singleList || document.querySelector('[data-tid="channel-list"],[data-tid="team-channel-list"]');
+  const main = [...document.querySelectorAll('[data-tid="app-layout-area--main"], main')]
+    .find(el => !list || !el.contains(list));
+  const panel = [...document.querySelectorAll(
+    '[data-tid="all-channels-list"],[data-tid="team-channels-list"],[role="dialog"]'
+  )].find(el => visible(el) && (
+    el.querySelector('[data-tid^="channel-list-item-text-"], a[href*="/l/channel/"]')
+    || /^(查看所有频道|所有频道|全部频道|all channels|see all channels)$/i.test(
+      clean(el.getAttribute('aria-label') || el.querySelector('h1,h2,h3')?.innerText))
+  ));
+  if (action === 'open') {
+    if (singleList) {
+      for (const heading of collapsed) heading.click();
+      return true;
+    }
+    const controls = [...document.querySelectorAll('button,a,[role="button"]')];
+    const trigger = controls.find(el => visible(el) && !el.closest('[data-tid="message-pane-body"]') &&
+      /^(查看(?:所有|全部)频道|所有频道|全部频道|see all channels|view all channels|all channels)(?:\s*[（(]?\d+[)）]?)?$/i
+        .test(clean(el.getAttribute('aria-label') || el.innerText)));
+    if (!trigger) return false;
+    trigger.click();
+    return true;
+  }
+  const root = singleList || (!sidebar && (panel || main)) || list
+    || document.querySelector('[data-tid="app-layout-area--sub-nav"]') || document;
+  const rows = new Map();
+  for (const el of root.querySelectorAll(channelSelector)) {
+    if (!visible(el) || el.closest('[data-tid="message-pane-body"]')) continue;
+    const tid = el.getAttribute('data-tid') || '';
+    let id = el.getAttribute('data-channel-id') || (
+      tid.startsWith('channel-list-item-text-') ? tid.slice('channel-list-item-text-'.length) : ''
+    );
+    if (el.matches('a[href]')) {
+      const url = new URL(el.href);
+      const match = (url.hash || url.pathname).match(/\/l\/channel\/([^/?#]+)/);
+      const group = url.searchParams.get('groupId') || new URLSearchParams(url.hash.split('?')[1]).get('groupId');
+      const teamsLink = url.protocol === 'https:' &&
+        ['teams.cloud.microsoft', 'teams.microsoft.com'].includes(url.hostname);
+      // 当前团队卡的 thread id 与频道深链的 groupId 有时采用不同标识体系。
+      const comparableGroup = /^19:/i.test(teamId || '') === /^19:/i.test(group || '');
+      if (!match || (!teamsLink && url.origin !== location.origin) ||
+          (teamId && group && comparableGroup && group.toLowerCase() !== teamId.toLowerCase())) continue;
+      try { id = decodeURIComponent(match[1]); } catch { continue; }
+    }
+    const title = el.querySelector('[data-tid="channel-name"]');
+    const name = clean(title?.innerText || el.innerText || el.getAttribute('aria-label'));
+    if (id && !/[/?#\s]/.test(id) && name && !rows.has(id)) rows.set(id, {id, name, node: el});
+  }
+  let scroller = null;
+  for (const {node} of rows.values()) {
+    let el = node.parentElement;
+    while (el && el !== document.body) {
+      if (el.clientHeight && el.scrollHeight > el.clientHeight + 3 &&
+          /auto|scroll/.test(getComputedStyle(el).overflowY)) {
+        scroller = el;
+        break;
+      }
+      if (el === root) break;
+      el = el.parentElement;
+    }
+    if (scroller) break;
+  }
+  const channels = [...rows.values()].map(({id, name}) => ({id, name}));
+  const top = scroller?.scrollTop || 0;
+  const end = !scroller || top + scroller.clientHeight >= scroller.scrollHeight - 3;
+  if (scroller && action === 'top') scroller.scrollTop = 0;
+  if (scroller && action === 'next' && !end) scroller.scrollTop += Math.max(1, scroller.clientHeight * .75);
+  const hidden = singleHeadings.find(el => el.id === 'single-team-hidden-channels');
+  let hiddenReady = !hidden;
+  for (let row = hidden?.nextElementSibling; row && !singleHeadings.includes(row); row = row.nextElementSibling) {
+    if ([row, ...row.querySelectorAll(channelSelector)].some(el => el.matches(channelSelector) && visible(el))) {
+      hiddenReady = true;
+      break;
+    }
+  }
+  const listed = singleList ? !collapsed.length && hiddenReady : root === panel || root === main;
+  return {channels, top, end, listed: !sidebar && listed,
+    moved: top !== (scroller?.scrollTop || 0)};
+}
 """
 
 # ══════════════════════════════════════════════════════════
@@ -610,10 +610,16 @@ JS_READ = r"""
   };
 
   const posts = [];
-  [...runway.children].forEach(box => {
-    if (box.tagName !== 'DIV') return;
-    const msg = q(box, 'channel-pane-message') || box;
+  const fileViewport = (q(pane, 'channel-pane-viewport') || pane).getBoundingClientRect();
+  let pendingFiles = false;
+  const explicitPosts = [...runway.querySelectorAll('[data-tid="channel-pane-message"]')]
+    .filter(msg => !msg.parentElement.closest('[data-tid="channel-pane-message"]'));
+  const candidates = explicitPosts.length ? explicitPosts :
+    [...runway.children].filter(box => box.tagName === 'DIV');
+  candidates.forEach(msg => {
+    if (msg.getAttribute('data-tid') === 'message-tombstone') return;
     const h = hdr(q(msg, 'post-message-subheader'));
+    const messageId = (msg.getAttribute('data-mid') || '').trim();
 
     //  ★ 用 T() 而不是 innerText ——
     //    innerText 会把表情图片的 alt 当文字吐出来
@@ -621,11 +627,18 @@ JS_READ = r"""
     const tEl = msg.querySelector('h1,h2,h3');
     const title = tEl ? T(tEl).trim() : '';
     const paras = [];
-    msg.querySelectorAll('p').forEach(p => {
+    const bodyElement = [...msg.querySelectorAll('[data-tid="message-body"]')]
+      .find(el => !el.closest('[data-tid="response-surface"]'));
+    (bodyElement || msg).querySelectorAll('p').forEach(p => {
       const t = T(p).replace(/[ \t]+/g, ' ').trim();
       if (t) paras.push(t);
     });
-    if (!h.author && !title && !paras.length) return;
+    if (!paras.length && bodyElement) {
+      const text = T(bodyElement).trim();
+      if (text) paras.push(text);
+    }
+    if (!title && !paras.length && !h.author && q(msg, 'message-tombstone')) return;
+    if (!h.author && !title && !paras.length && !messageId) return;
 
     const replies = [];
     const rs = q(msg, 'response-surface');
@@ -677,10 +690,75 @@ JS_READ = r"""
       });
     }
 
+    const attachments = [];
+    const wrapper = msg.parentElement;
+    const fileScope = wrapper && wrapper !== runway &&
+      wrapper.querySelectorAll('[data-tid="channel-pane-message"]').length === 1 ? wrapper : msg;
+    const surface = '[data-tid*="file-attachment-grid"],[data-tid="attachment"],' +
+      '[data-tid="file-attachment"],[data-tid="attachment-card"],[data-tid="file-card"]';
+    const sharepoint = /\.(?:sharepoint\.(?:com|cn)|sharepoint-df\.com)$/i;
+    const nameOf = el => (el.getAttribute('download') || el.getAttribute('title') ||
+      el.innerText || el.getAttribute('aria-label') || '').trim();
+    fileScope.querySelectorAll('a[href]').forEach(link => {
+      let url;
+      try { url = new URL(link.href, location.href); } catch { return; }
+      if (url.protocol !== 'https:') return;
+      const sharedFile = /^\/:[bipuvwx]:\//i.test(url.pathname) && sharepoint.test(url.hostname);
+      const namedFile = /\.(?:pdf|docx?|xlsx?|pptx?|ppsx?|od[tfsp]|rtf|zip|7z|rar|csv|txt|jpe?g|png|gif|webp|mp4|mp3|mov)$/i
+        .test(url.pathname);
+      if (link.closest(surface) || sharedFile || namedFile) {
+        attachments.push({name: nameOf(link), url: url.href});
+      }
+    });
+    fileScope.querySelectorAll('[data-tid="file-preview-root"] [data-tid^="file-chiclet-"]').forEach(card => {
+      // The displayed card keeps multiple file references in its React props.
+      // Only read the URL field and only take the exact file shown by this card.
+      const name = (card.getAttribute('title') ||
+        (card.getAttribute('data-tid') || '').slice('file-chiclet-'.length)).trim();
+      if (!name) return;
+      const propsKey = Object.keys(card).find(key => key.startsWith('__reactProps$'));
+      if (!propsKey) return;
+      const files = card[propsKey]?.atpSharepointData;
+      if (!Array.isArray(files)) return;
+      const urls = new Set();
+      for (const entry of files) {
+        if (typeof entry?.URL !== 'string' || entry.URL.length > 4096) continue;
+        try {
+          const url = new URL(entry.URL);
+          const file = decodeURIComponent(url.pathname.split('/').at(-1));
+          if (url.protocol === 'https:' && !url.search && !url.hash &&
+              !url.username && !url.password && !url.port && sharepoint.test(url.hostname) &&
+              file.normalize('NFC') === name.normalize('NFC')) urls.add(url.href);
+        } catch {}
+      }
+      if (urls.size === 1) attachments.push({name, url: [...urls][0]});
+    });
+    fileScope.querySelectorAll(surface).forEach(grid => {
+      const priorCount = attachments.length;
+      [grid, ...grid.querySelectorAll('[aria-label],[title],[data-file-url]')].forEach(el => {
+        const fileUrl = el.getAttribute('data-file-url');
+        if (fileUrl) attachments.push({name: nameOf(el), url: fileUrl});
+        for(const attr of ['aria-label', 'title']){
+          const label = el.getAttribute(attr) || '';
+          if(label.includes('https://')) attachments.push({label});
+        }
+      });
+      if (!pendingFiles && attachments.length === priorCount &&
+          grid.matches('[data-tid*="file-attachment-grid"]') &&
+          grid.querySelector('[data-is-focusable][tabindex]') &&
+          !grid.querySelector('[data-tid="file-preview-root"]')) {
+        const bounds = grid.getBoundingClientRect();
+        pendingFiles = bounds.width > 0 && bounds.height > 0 &&
+          bounds.top < fileViewport.bottom && bounds.bottom > fileViewport.top;
+      }
+    });
     posts.push({
+      messageId,
+      ...(/^\d{13}$/.test(messageId) ? {timestampMs: Number(messageId)} : {}),
       author: h.author, time: h.time, edited: h.edited,
       title: title, text: paras.join('\n'),
       replies: replies, replyCount: replies.length,
+      attachments,
       //  反应（表情 + 数量）。读不到就是空数组。
       reactions: readReactions(msg),
     });
@@ -689,36 +767,20 @@ JS_READ = r"""
   return {
     ok: true,
     channel: (document.title || '').split('|').map(s => s.trim())[2] || '',
+    selectedId: [...document.querySelectorAll('[data-tid^="channel-list-item-text-"]')]
+      .find(el => el.getClientRects().length &&
+        el.closest('[aria-selected="true"],[aria-current="page"],[aria-current="true"]'))
+      ?.getAttribute('data-tid').slice('channel-list-item-text-'.length) || '',
     posts: posts,
     nPosts: posts.length,
     nReplies: posts.reduce((a, b) => a + b.replies.length, 0),
+    pendingFiles,
+    visible: document.visibilityState === 'visible',
     empty: !!q(pane, 'channel-empty-state'),
+    timeline: (""" + teams_scroll.JS_TIMELINE + r""")(pane),
   };
 }
 """
-
-JS_SCROLL_UP = r"""
-() => {
-  const pane = document.querySelector('[data-tid="message-pane-body"]');
-  if (!pane) return null;
-  const vp = pane.querySelector('[data-tid="channel-pane-viewport"]') || pane;
-  const before = vp.scrollTop;
-  const step = Math.max(240, vp.clientHeight * 0.9);
-  vp.scrollTop = Math.max(0, before - step);
-  //  有些虚拟列表只认 wheel 事件，不认 scrollTop 赋值
-  try {
-    vp.dispatchEvent(new WheelEvent('wheel',
-      {deltaY: -step, bubbles: true, cancelable: true}));
-  } catch (e) {}
-  return {before: before, after: vp.scrollTop, atTop: vp.scrollTop <= 1};
-}
-"""
-#  ↑ JS_SCROLL_UP 已**弃用**：实测 `scrollTop` 赋值对 Teams 的虚拟列表无效，
-#    现在统一走 teams_scroll.wheel_page()（CDP 真滚轮事件）。
-#    保留这段字符串只为留个对照，代码里没有任何调用点。
-#    若确认不再需要，可连同本段一起删（见 _tools/check_api_surface.py 的思路：
-#    死代码应当可见，而不是靠猜）。
-
 
 # ══════════════════════════════════════════════════════════
 #  JS：读附件卡
@@ -965,14 +1027,35 @@ def attach_to_posts(posts: list[dict], items: list[dict]) -> int:
 #  DJ 序列化助手 / Python 侧工具
 # ══════════════════════════════════════════════════════════
 
-def _msg_key(m: dict) -> str:
-    """一条消息的稳定标识（用于去重与合并）。"""
+def _legacy_msg_key(m: dict) -> str:
     return "|".join((
         (m.get("author") or "").strip(),
         (m.get("time") or "").strip(),
         (m.get("title") or "").strip()[:60],
         (m.get("text") or "").strip()[:80],
     ))
+
+
+def _msg_key(m: dict) -> str:
+    """优先用 Teams 帖子 ID，接收没有 ID 字段的旧归档。"""
+    mid = str(m.get("messageId") or "").strip()
+    return f"id:{mid}" if mid else _legacy_msg_key(m)
+
+
+def _read_post_attachments(items: list) -> list[dict]:
+    from . import download, sp_download
+
+    by_url = {}
+    for item in items:
+        label = item.get("label")
+        file = sp_download.link_from_label(label) if label else item
+        if not file:
+            continue
+        url = teams.safe_url(file.get("url"))
+        if url:
+            name = (file.get("name") or "").strip() or download.guess_name(url)
+            by_url.setdefault(url, {"url": url, "name": name[:180]})
+    return list(by_url.values())
 
 
 def merge_posts(new: list, old: list) -> list:
@@ -986,55 +1069,39 @@ def merge_posts(new: list, old: list) -> list:
       所以「这次没收到」经常只是没滚到，不代表消息真的没附件了。
       直接以新盖旧 → 上一轮辛苦收到的 PDF 链接会被抹掉。
     """
+    items = [m for m in list(new) + list(old) if isinstance(m, dict)]
+    aliases: dict[str, set[str]] = {}
+    for m in items:
+        legacy = _legacy_msg_key(m)
+        if m.get("messageId") and legacy.strip("|"):
+            aliases.setdefault(legacy, set()).add(_msg_key(m))
     seen: dict = {}
     out: list = []
-    for m in list(new) + list(old):
-        if not isinstance(m, dict):
-            continue
+    for m in items:
         k = _msg_key(m)
         if not k.strip("|"):
             continue
+        if not m.get("messageId") and len(aliases.get(k, ())) == 1:
+            k = next(iter(aliases[k]))
         if k in seen:
-            #  重复的（旧的）只用来补附件，别的不动
             prev = seen[k]
-            atts = prev.setdefault("attachments", [])
-            have = {(a.get("url"), a.get("name")) for a in atts}
-            for a in (m.get("attachments") or []):
-                if (a.get("url"), a.get("name")) not in have:
-                    atts.append(a)
-                    have.add((a.get("url"), a.get("name")))
+            atts = {}
+            for a in (prev.get("attachments") or []) + (m.get("attachments") or []):
+                key = (a.get("url") or a.get("name")) if isinstance(a, dict) else a
+                atts.setdefault(key, a)
+            prev["attachments"] = list(atts.values())
+            if not prev.get("file_text") and m.get("file_text"):
+                prev.update(file_text=m["file_text"], file_note=m.get("file_note") or "")
+            if len(m.get("replies") or []) > len(prev.get("replies") or []):
+                prev.update(replies=m["replies"], replyCount=len(m["replies"]))
+            if not prev.get("messageId") and m.get("messageId"):
+                prev["messageId"] = m["messageId"]
+            if not prev.get("timestampMs") and m.get("timestampMs"):
+                prev["timestampMs"] = m["timestampMs"]
             continue
-        seen[k] = m
-        out.append(m)
+        seen[k] = dict(m)
+        out.append(seen[k])
     return out
-
-
-def _wait_for(page, js: str, ok, tries: int = 25, gap: float = 1.0) -> dict:
-    """轮询等条件成立。比固定 sleep 可靠 —— SPA 加载时间波动很大。"""
-    last: dict = {}
-    fails = 0
-    for attempt in range(tries):
-        try:
-            last = page.eval(js) or {}
-        except Exception as e:
-            #  轮询期间页面正在重建，eval 偶尔失败是常态；
-            #  但若每次都失败，这条记录就是「等不到条件」的唯一线索
-            fails += 1
-            log.debug("轮询求值失败（第 %d/%d 次）：%s", attempt + 1, tries, e)
-            last = {}
-        try:
-            if ok(last):
-                if fails:
-                    log.debug("轮询第 %d 次成功（期间失败 %d 次）",
-                              attempt + 1, fails)
-                return last
-        except Exception as e:
-            log.debug("轮询条件判断出错（当作未满足）：%s", e)
-        time.sleep(gap)
-    if fails:
-        log.warning("轮询等不到条件：共 %d 次里求值失败 %d 次（可能是页面一直没加载完）",
-                    tries, fails)
-    return last
 
 
 def _guard(page, quiet: bool = True) -> None:
@@ -1050,743 +1117,943 @@ def _guard(page, quiet: bool = True) -> None:
 #  阶段 1：枚举团队 + 频道
 # ══════════════════════════════════════════════════════════
 
-def _go_home(page, tries: int = 3) -> bool:
-    """回到团队列表页，等卡片出来。
+def _remaining(deadline: float) -> float:
+    return max(0.0, deadline - time.monotonic())
 
-    ★ 关键：Teams 是 SPA，``goto`` 同一域名**不会**重置状态
-      （页面不重新加载，视图还停在原处）。
-      真正管用的是点左上角的「所有团队」按钮 —— 实测 100% 有效。
 
-      所以顺序是：先点按钮 → 不行再 goto → 每次之后都等卡片。
-    """
-    for attempt in range(tries):
-        #  ① 先试着点「所有团队」（最可靠）
+def _catalog_eval(page, script, deadline):
+    remaining = _remaining(deadline)
+    return page.eval(script, timeout=min(1.0, remaining)) if remaining and not cancelled() else None
+
+
+def _catalog_call(page, script, args, deadline):
+    remaining = _remaining(deadline)
+    return page.call(script, args, timeout=min(1.0, remaining)) if remaining and not cancelled() else None
+
+
+def _catalog_state(page, condition, deadline):
+    while not cancelled() and _remaining(deadline):
         try:
-            r = page.eval(JS_BACK_TO_TEAMS)
-            if isinstance(r, dict) and r.get("ok"):
-                st = _wait_for(page, JS_STATE,
-                               lambda v: v.get("cards", 0) > 0,
-                               tries=12, gap=1.0)
-                if st.get("cards", 0) > 0:
-                    return True
-        except Exception as e:
-            log.debug("点「所有团队」失败：%s", e)
-
-        #  ② 还在团队里 → goto 兜底（加了 r= 参数强制当成新导航）
-        try:
-            page.goto(HOME_URL if attempt == 0 else f"{HOME_URL}?r={attempt}",
-                      timeout=40000)
-        except Exception as e:
-            log.debug("导航回首页失败：%s", e)
-        _guard(page)
-        st = _wait_for(page, JS_STATE, lambda v: v.get("cards", 0) > 0,
-                       tries=20, gap=1.2)
-        if st.get("cards", 0) > 0:
-            return True
-
+            state = _catalog_eval(page, JS_STATE, deadline) or {}
+            if condition(state):
+                return True
+        except Exception:
+            log.debug("Teams 页面正在切换，等待目录出现")
+        _CANCEL.wait(min(.18, _remaining(deadline)))
     return False
 
 
-def enum_teams_and_channels(page, progress=None) -> list[dict]:
-    """进每个团队收集频道列表。
+def _go_home(page, deadline: float) -> bool:
+    """优先使用已有团队页，在同一个时限内导航一次作为回退。"""
+    def cards(state):
+        return state.get("cards", 0) > 0
 
-    返回 ``[{id, name, channels:[{id, name}]}]``。
+    try:
+        if cards(_catalog_eval(page, JS_STATE, deadline) or {}):
+            return True
+        back = _catalog_eval(page, JS_BACK_TO_TEAMS, deadline) or {}
+        if back.get("ok") and _catalog_state(page, cards, min(deadline, time.monotonic() + 1.2)):
+            return True
+        if cancelled() or not _remaining(deadline):
+            return False
+        page.goto(HOME_URL, wait_until="none", timeout=max(1, int(_remaining(deadline) * 1000)))
+    except Exception:
+        log.debug("未能导航到 Teams 团队目录", exc_info=True)
+    return _catalog_state(page, cards, deadline)
 
-    这是唯一需要点击的阶段 —— 因为频道的完整列表只在进团队后
-    才渲染出来（Teams 不提供「列出所有频道」的公开接口）。
-    但每类只点一次，且不需要用户参与。
-    """
-    def say(msg: str) -> None:
-        log.info(msg)
-        if progress:
-            try:
-                progress(msg)
-            except Exception:
-                pass
 
-    #  注：点击逻辑已内联进各个 JS 函数，不需要再往 window 上挂东西
-    #  （挂了也会被页面重载冲掉，见 _JS_CLICK_IMPL 的注释）
+def _scan_channel_list(page, team_id: str, *, sidebar: bool, deadline: float) -> tuple[list[dict], bool]:
+    """边滚边收集，兼容只渲染当前视口的频道列表。"""
+    args = {"teamId": team_id, "sidebar": sidebar}
+    first = _catalog_call(page, JS_CHANNEL_CATALOG, {**args, "action": "top"}, deadline) or {}
+    if first.get("moved"):
+        _CANCEL.wait(min(.2, _remaining(deadline)))
+    if not sidebar and not first.get("listed"):
+        return [], False
+    found = {}
+    for _ in range(80):
+        if cancelled() or not _remaining(deadline):
+            break
+        state = _catalog_call(page, JS_CHANNEL_CATALOG, {**args, "action": "next"}, deadline) or {}
+        if not sidebar and not state.get("listed"):
+            break
+        for channel in state.get("channels") or []:
+            found[channel["id"]] = channel
+        if state.get("end"):
+            return list(found.values()), True
+        if not state.get("moved"):
+            break
+        _CANCEL.wait(min(.2, _remaining(deadline)))
+    return list(found.values()), False
 
-    if not _go_home(page):
-        say("打不开团队列表")
+
+def _team_channel_catalog(page, team_id: str, deadline: float) -> tuple[list[dict], str]:
+    """在同一个时限内读取侧栏和只读「查看所有频道」。"""
+    sidebar_deadline = min(deadline, time.monotonic() + 1)
+    shown, sidebar_complete = _scan_channel_list(page, team_id, sidebar=True, deadline=sidebar_deadline)
+    action = {"action": "open", "teamId": team_id}
+    if not _catalog_call(page, JS_CHANNEL_CATALOG, action, deadline):
+        return shown, "shown" if sidebar_complete else "partial"
+    while not cancelled() and _remaining(deadline):
+        state = _catalog_call(page, JS_CHANNEL_CATALOG, {"action": "read", "teamId": team_id}, deadline) or {}
+        if state.get("listed") and state.get("channels"):
+            listed, complete = _scan_channel_list(page, team_id, sidebar=False, deadline=deadline)
+            merged = {c["id"]: c for c in shown + listed}
+            return list(merged.values()), "all" if complete else "partial"
+        _CANCEL.wait(min(.18, _remaining(deadline)))
+    return shown, "partial"
+
+
+def enum_teams_and_channels(page, progress, deadline: float, previous: list[dict]) -> list[dict]:
+    """按总时限读取团队，优先补上次未完成的清单。"""
+    if not _go_home(page, min(deadline, time.monotonic() + TEAM_CATALOG_BUDGET_SEC)):
         return []
+    teams = _catalog_eval(page, JS_TEAMS, deadline) or []
+    groups = [{"id": team.get("id") or "", "name": (team.get("name") or "").strip(),
+               "channels": [], "catalog": "pending"} for team in teams]
+    prior = {_team_key(team): team for team in previous}
+    ordered = sorted(groups, key=lambda team: prior.get(_team_key(team), {}).get("catalogCheckedAt") or "")
+    for i, group in enumerate(ordered, 1):
+        if cancelled() or not _remaining(deadline):
+            break
+        progress(f"正在读取团队目录 {i}/{len(groups)}")
+        budget = min(deadline, time.monotonic() + TEAM_CATALOG_BUDGET_SEC)
+        team_id = group["id"]
+        try:
+            if (_go_home(page, budget) and _catalog_call(page, JS_OPEN_TEAM, team_id, budget)
+                and _catalog_state(page, lambda state: not state.get("cards") and
+                                   (state.get("single") or state.get("chans", 0) > 0),
+                                   min(budget, time.monotonic() + 2))):
+                if not group["name"]:
+                    group["name"] = _read_team_name(page, budget)
+                channels, catalog = _team_channel_catalog(page, team_id, budget)
+                if channels:
+                    group.update(channels=channels, catalog=catalog)
+        except Exception:
+            log.debug("读取团队频道失败", exc_info=True)
+        if not cancelled():
+            group["catalogCheckedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        if not group["channels"]:
+            group["error"] = "未能确认频道清单"
+    return groups
 
-    teams = page.eval(JS_TEAMS) or []
-    say(f"找到 {len(teams)} 个团队")
 
-    out: list[dict] = []
-    for t in teams:
-        #  ★ 每次都要先回列表 —— 进过团队之后卡片列表会被替换掉，
-        #    留在原地再查卡片会查不到（这是踩过的坑）。
-        if not _go_home(page):
-            say(f"「{t['name']}」回不去列表，跳过")
-            continue
-
-        #  ★ 新版 Teams 读不到团队 id（行上只有文字），
-        #    所以优先按**名字**点；老版本传 id 也能走。
-        opened = False
-        if t.get("name"):
-            opened = bool(page.call(JS_OPEN_TEAM, t["name"]))
-        if not opened and t.get("id"):
-            opened = bool(page.call(JS_OPEN_TEAM, t["id"]))
-        if not opened:
-            say(f"「{t['name']}」打不开，跳过")
-            continue
-
-        st = _wait_for(page, JS_STATE, lambda v: v.get("chans", 0) > 0,
-                       tries=25, gap=1.2)
-        if st.get("chans", 0) <= 0:
-            say(f"「{t['name']}」没等到频道")
-            out.append({"id": t["id"], "name": t["name"], "channels": []})
-            continue
-
-        chans = page.eval(JS_CHANNELS) or []
-        say(f"「{t['name']}」{len(chans)} 个频道")
-        out.append({
-            "id": t["id"], "name": t["name"],
-            "channels": [{"id": c["id"], "name": c["name"]} for c in chans],
-        })
-
-    return out
-
+def _read_team_name(page, deadline: float) -> str:
+    """在团队页从专属标题读取团队名。"""
+    js = """() => {
+      const header = document.querySelector('[data-tid="channel-list-pane-header"]');
+      const title = header?.querySelector('[data-tid="team-name"],h1,h2,h3')
+                    || document.querySelector('[data-tid="team-channel-list"] h2');
+      return (title?.innerText || '').trim();
+    }"""
+    try:
+        return str(_catalog_eval(page, js, deadline) or "").strip()
+    except Exception:
+        return ""
 
 # ══════════════════════════════════════════════════════════
 #  阶段 2：按频道 ID 抓消息
 # ══════════════════════════════════════════════════════════
 
-def _channel_page_ready(page) -> bool:
-    """页面上到底有没有「内容」——用来区分「还没加载」和「真的没消息」。"""
-    js = r"""
-    (() => {
-      const b = document.body;
-      if (!b) return false;
-      const t = (b.innerText || '').trim();
-      if (t.length < 20) return false;
-      return !!(document.querySelector('[data-tid="message-pane-body"]')
-             || document.querySelector('[data-tid="channel-pane-runway"]')
-             || document.querySelector('[data-tid="channel-list"]')
-             || document.querySelector('[role="tab"]'));
-    })()
-    """
-    try:
-        return bool(page.eval(js))
-    except Exception:
-        return False
+_JS_CHANNEL_STATE = r"""
+() => {
+  const marker = '[data-tid^="channel-list-item-text-"]';
+  const item = [...document.querySelectorAll(marker + ',[data-channel-id]')]
+    .find(el => el.getClientRects().length &&
+      el.closest('[aria-selected="true"],[aria-current="page"],[aria-current="true"]'));
+  const label = item?.matches(marker) ? item : item?.querySelector(marker);
+  const route = (location.hash || location.pathname).match(/\/l\/channel\/([^/?#]+)/);
+  const host = location.hostname.toLowerCase();
+  const pane = document.querySelector('[data-tid="message-pane-body"]');
+  return {
+    selected: (label?.innerText || '').trim(),
+    selectedId: item?.getAttribute('data-channel-id') ||
+      label?.getAttribute('data-tid')?.slice('channel-list-item-text-'.length) || '',
+    routeChannel: route?.[1] || '',
+    launcher: location.pathname.includes('/launcher') || !!document.getElementById('openTeamsClientInBrowser'),
+    auth: ['login.microsoftonline.com','login.live.com','login.microsoft.com'].includes(host) ||
+      host.startsWith('adfs.') || location.pathname.includes('/oauth2/'),
+    reauth: !!document.querySelector('[data-tid^="banner-notification-action-auth-banner-"]')?.getClientRects().length,
+    visible: document.visibilityState === 'visible',
+    pane: !!pane,
+    msgs: pane?.querySelectorAll('[data-tid="channel-pane-runway"] [data-tid="channel-pane-message"]').length || 0,
+    empty: !!document.querySelector('[data-tid="channel-empty-state"]'),
+  };
+}
+"""
 
 
-def _channel_is_login(page) -> bool:
-    """当前是不是掉到微软登录页了。"""
-    try:
-        url = (page.eval("location.href") or "").lower()
-    except Exception:
-        return False
-    return any(k in url for k in (
-        "login.microsoftonline.com", "login.live.com",
-        "login.microsoft.com", "adfs.", "/oauth2/"))
-
-
-def _recover_channel(page, channel_id: str) -> str:
-    """把频道页救回来。返回做过什么（空串 = 没动）。
-
-    ★ 为什么需要它 ★
-      以前 read_channel 只在「launcher 中转页」时才 guard。
-      可是实测里更常见的是**页面空白**或**掉登录**：
-      body 为空、只剩标题栏，URL 已经跳到 login.microsoftonline.com。
-      这种情况下 JS_READ 找不到 message-pane-body，
-      报出来的原因是 "no-pane" —— 把「浏览器没就绪」伪装成「频道结构不对」，
-      然后这个频道就被判失败、数据一条都没有。
-
-      用户不该为此再点一次按钮 —— 程序自己应该：
-        回首页 → 等 Teams 就绪 → 清场 → 重新进频道。
-    """
-    from . import teams_guard, teams_reader
-
-    acted = ""
-
-    #  ① 掉登录 / 中转页：先回首页让它自己验一次会话
-    if _channel_is_login(page):
-        acted = "掉登录，回首页"
-        try:
-            page.goto(teams_reader.TEAMS_URL, timeout=45000)
-        except Exception:
-            pass
-        try:
-            teams_reader.wait_teams_ready(timeout=45, quiet=True)
-        except Exception:
-            pass
-
-    #  ② 页面空白（Teams 还在启动 / 渲染挂了）：回首页重进更彻底
-    if not acted and not _channel_page_ready(page):
-        acted = "页面空白，回首页重进"
-        try:
-            page.goto(teams_reader.TEAMS_URL, timeout=45000)
-            teams_reader.wait_teams_ready(timeout=45, quiet=True)
-        except Exception:
-            pass
-
-    #  ③ 不管哪种，都清一次场（中转页横幅 / 弹窗），再回目标频道
-    try:
-        teams_guard.guard(page, teams_reader.TEAMS_URL, quiet=True)
-    except Exception:
-        pass
-    try:
-        page.goto(CHANNEL_URL + channel_id, timeout=45000)
-    except Exception:
-        pass
-    return acted
-
-
-def _fail_reason(page, fallback: str = "no-pane") -> str:
-    """失败时给出**真实**原因，不要一律 no-pane。"""
-    if _channel_is_login(page):
-        return "需要重新登录 Teams（登录态掉了）"
-    if not _channel_page_ready(page):
-        return "Teams 页面没加载出来（空白页）"
-    return fallback
-
-
-def _teams_logged_in(page) -> bool:
-    """Teams 现在是登录状态吗（能看见消息区/侧栏，而不是落地页）。"""
-    js = r"""
-    (() => {
-      if (location.href || '').indexOf('login.microsoftonline.com') >= 0) return false;
-      if (document.querySelector('[data-tid="message-pane-body"]')) return true;
-      if (document.querySelector('[data-tid="channel-list"]')) return true;
-      if (document.querySelector('[data-tid="app-bar"]')) return true;
-      //  落地页特征：只有「登录 / 加入会议」
-      const t = (document.body && document.body.innerText || '');
-      if (/我们正在为你设置内容|登录\s*\n?\s*加入会议/.test(t)) return false;
-      return false;
-    })()
-    """
-    try:
-        return bool(page.eval(js))
-    except Exception:
-        return False
-
-
-def _ensure_teams_ready(page, say, allow_visible: bool = True) -> bool:
-    """确保 Teams 处于已登录且界面就绪的状态。必要时**自己弹窗**让 SSO 完成。
-
-    ★ 微软的交互式登录在无头浏览器里永远卡在「尝试使你登录」，
-      所以掉登录时必须切可见窗口 —— 这不是让用户"再点一次按钮"，
-      而是程序自己把窗口摆好、登录完自己接着抓。
-    """
+def _ensure_teams_ready(page, say, allow_visible: bool = True, *,
+                        deadline: float | None = None, allow_catalog: bool = False) -> str:
+    """检查当前标签的应用外壳。遇到交互式登录时释放收取任务。"""
     from . import teams_reader
 
-    #  ① 已经在就绪状态
-    if _teams_logged_in(page):
-        return True
+    started = time.monotonic()
+    expires = min(started + 10.0, deadline) if deadline is not None else started + 10.0
+    if cancelled():
+        return "unavailable"
+    say("正在检查 Teams 会话…")
+    result = teams_reader.wait_teams_ready(
+        page=page, deadline=expires, quiet=True, stop=_CANCEL.wait,
+    )
+    state = result["state"]
+    if state in {"sign-in", "reauth"} and not cancelled():
+        if allow_visible and not allow_catalog:
+            teams_reader.activate_page(page, deadline=min(expires, time.monotonic() + .8))
+        say("Teams 需要登录，请点左栏「打开」，登录后再更新")
+    log.info("Teams 会话检查耗时 %.2f 秒，状态=%s", time.monotonic() - started, state)
+    return state
 
-    #  ② 回首页等一下（有时只是没渲染完）
-    say("检查 Teams 登录态…")
-    try:
-        page.goto(teams_reader.TEAMS_URL, timeout=45000)
-    except Exception:
-        pass
-    try:
-        teams_reader.wait_teams_ready(timeout=45, quiet=True)
-    except Exception:
-        pass
-    if _teams_logged_in(page):
-        say("Teams 已就绪")
-        return True
 
-    #  ③ 掉登录 → 切可见窗口，让微软 SSO 自己完成（通常不用输密码）
-    if allow_visible:
-        say("Teams 登录态掉了，正在打开窗口恢复…（无需操作，等它自己完成）")
-        #  如果日常浏览器里本来就是登录好的，提示可以复用，免得再登一次
+def _wrong_channel(state: dict, channel_id: str) -> bool:
+    selected = state.get("selectedId") or state.get("routeChannel")
+    return bool(selected and unquote(selected) != unquote(channel_id))
+
+
+def _wait_for_channel(page, tries: int | None = None, gap: float = .3, *,
+                      deadline: float | None = None, channel_id: str = "",
+                      allow_launcher: bool = True, require_selected: bool = False, stop=None) -> dict:
+    """等消息区、空频道或需处理的登录／中转页，共享调用方时限。"""
+    from . import teams_reader
+
+    if deadline is None:
+        deadline = time.monotonic() + (tries or 14) * gap
+    last = {}
+    wrong_since = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        if stop and stop(0):
+            break
         try:
-            if not getattr(config, "BROWSER_REUSE_PROFILE", False):
-                from . import browser as _b
-                log.info("提示：若你日常浏览器里 Teams 是登录状态，可设 "
-                         "MBPK_BROWSER_REUSE_PROFILE=1（并用 MBPK_BROWSER 指定浏览器）"
-                         "直接复用登录态，当前浏览器=%s",
-                         _b.display_name(_b.find()))
+            last = page.eval(_JS_CHANNEL_STATE, timeout=min(.85, remaining)) or {}
         except Exception:
-            pass
-        try:
-            teams_reader.open_teams(headless=False)
-        except Exception as e:
-            log.info("打开可见窗口失败：%s", e)
-        deadline = time.time() + 240
-        while time.time() < deadline:
-            time.sleep(6)
-            try:
-                page = teams_reader._get_page() or page      # noqa: SLF001
-            except Exception:
-                pass
-            if _teams_logged_in(page):
-                say("Teams 登录态已恢复")
-                return True
-        say("Teams 仍未登录：需要在弹出的窗口里用微软账号登录一次")
+            last = {}
+        if last.get("reauth"):
+            return {**last, "need_login": True}
+        content = last.get("msgs") or last.get("empty")
+        if content and (not require_selected or last.get("selectedId")):
+            if not channel_id or not _wrong_channel(last, channel_id):
+                return last
+            wrong_since = wrong_since or time.monotonic()
+            # SPA 换频道会短暂保留上一频道的 DOM，给它一次更新机会。
+            if not require_selected and time.monotonic() - wrong_since >= .6:
+                return last
+        else:
+            wrong_since = None
+        if last.get("launcher") and allow_launcher:
+            return last
+        if last.get("auth") and teams_reader.session_state(page, deadline=deadline) == "sign-in":
+            return {**last, "need_login": True}
+        delay = min(gap, max(0, deadline - time.monotonic()))
+        if stop:
+            if stop(delay):
+                break
+        else:
+            time.sleep(delay)
+    return last
 
-    return _teams_logged_in(page)
+
+_JS_CLICK_CHANNEL = r"""
+({key, teamId, openedTeam}) => {
+  const tree = document.querySelector('#single-team-shown-channels') ||
+               document.querySelector('#single-team-hidden-channels');
+  const grid = document.querySelector('[data-tid="teams-grid-view"] [data-testid="team-name"]');
+  if (!tree && !grid && !location.pathname.startsWith('/v2/')) return 'legacy';
+  const row = [...(tree?.parentElement.querySelectorAll('[data-tid^="channel-list-item-text-"]') || [])]
+    .find(el => el.getAttribute('data-tid') === 'channel-list-item-text-' + key &&
+                el.getClientRects().length)
+    ?.closest('a[role="treeitem"]');
+  if (row) {
+    if (row.getAttribute('aria-selected') !== 'true') row.click();
+    return 'opened';
+  }
+  const hidden = document.querySelector('#single-team-hidden-channels[aria-expanded="false"]');
+  const teamMenu = grid ? null : document.querySelector('button[data-tid^="team-context-menu-more-button-"]');
+  const currentTeam = teamMenu?.getAttribute('data-tid').slice('team-context-menu-more-button-'.length);
+  if (hidden?.getClientRects().length && (openedTeam || !teamId || currentTeam === teamId)) {
+    hidden.click();
+    return 'expanded';
+  }
+  return 'missing';
+}
+"""
+
+
+def _open_channel_in_sidebar(page, channel_id, team_id, deadline):
+    """按精确频道 ID 使用 Teams 当前导航。旧表面仍可使用频道链接。"""
+    def click(opened_team=False):
+        remaining = _remaining(deadline)
+        if cancelled() or not remaining:
+            return None
+        target = {"key": channel_id, "teamId": team_id, "openedTeam": opened_team}
+        try:
+            return page.call(_JS_CLICK_CHANNEL, target, timeout=min(2.2, remaining))
+        except Exception:
+            return "transition"
+
+    state = click()
+    initial_wait = min(deadline, time.monotonic() + 2)
+    while state == "transition" and not cancelled() and _remaining(initial_wait):
+        _CANCEL.wait(min(.18, _remaining(initial_wait)))
+        state = click()
+    if state == "legacy" or not state:
+        return None
+    if state == "opened":
+        return True
+
+    if state != "expanded":
+        if not team_id or not _go_home(page, min(deadline, time.monotonic() + 3)):
+            return False
+        remaining = _remaining(deadline)
+        if cancelled() or not remaining:
+            return False
+        try:
+            if not page.call(JS_OPEN_TEAM, team_id, timeout=min(2.2, remaining)):
+                return False
+        except Exception:
+            # 真实点击可能在已经导航之后失去当前页面上下文，由下方频道 ID 确认结果。
+            log.debug("等待团队切换后的频道侧栏")
+    while not cancelled() and _remaining(deadline):
+        if click(opened_team=True) == "opened":
+            return True
+        _CANCEL.wait(min(.15, _remaining(deadline)))
+    return False
+
+
+_HISTORY_BUSY_LIMIT_SEC = 12
 
 
 def read_channel(page, channel_id: str,
                  scroll_rounds: int = DEFAULT_SCROLL_ROUNDS,
                  budget_sec: int = CHANNEL_BUDGET_SEC,
                  known: set | None = None,
-                 deep: bool = False) -> dict:
-    """抓一个频道的消息（用深度链接直达，不点击）。
-
-    ``known``：上次抓取的消息 key 集合（增量模式）。
-    滚动途中发现「整屏都是已抓过的消息」就提前收工 ——
-    新消息总是出现在最下面，追上历史之后继续翻只会读到旧数据。
-
-    ``deep``：**深度归档**。忽略 known，一直滚到连续多轮没有新消息为止，
-    用来把历史消息补进本地缓存（搜索要能搜到，就必须先有）。
-    日常增量抓取不要开它 —— 一个频道可能要滚上百轮。
-
-    返回 ``{ok, posts:[...], nPosts, nReplies, reason?}``
-    """
-    t0 = time.time()
-
-    #  ★ 深度归档：不能因为「这屏都见过」就停 —— 那正是增量模式的做法，
-    #    也正是它导致老消息进不来的原因。
-    if deep:
-        known = None
-
-    #  ① 走快路径 `_#/l/channel/{id}`
+                 deep: bool = False, *, deadline: float | None = None,
+                 team_id: str = "", progress=None, checkpoint=None) -> dict:
+    """在组件的 Teams 标签里读取历史，包括后台窗口中的网页。"""
+    expires = time.monotonic() + budget_sec
+    if deadline is not None:
+        expires = min(expires, deadline)
+    emulated = False
     try:
-        page.goto(CHANNEL_URL + channel_id, timeout=45000)
-    except Exception as e:
-        return {"ok": False, "reason": f"导航失败：{str(e)[:90]}",
-                "posts": [], "nPosts": 0, "nReplies": 0}
-
-    st = _wait_for_channel(page, tries=14)
-
-    #  ★ 页面压根没起来（空白 / 掉登录）→ 自救一次再判
-    #    实测：这里以前直接往下走，最后报 "no-pane"，看起来像频道结构问题，
-    #    其实是浏览器没就绪。用户不该为此再点一次。
-    if (not st.get("empty") and not st.get("launcher")
-            and (st.get("msgs") or 0) <= 0 and not _channel_page_ready(page)):
-        acted = _recover_channel(page, channel_id)
-        if acted:
-            log.info("频道页未就绪（%s），已自救：%s", channel_id[:18], acted)
-        st = _wait_for_channel(page, tries=22)
-
-    if st.get("launcher"):
-        #  ★ 万一落到了「加入对话」中转页 → 点「改用 Web 应用」拉回网页版。
-        #    需要兜底，因为 Teams 有时会忽略 `_#` 前缀。
-        log.debug("落到中转页，改走备用路径")
-        _guard(page)
-        if not st.get("pane") and not st.get("chans"):
+        timeout = min(.6, _remaining(expires))
+        if timeout and not cancelled() and page.eval("document.visibilityState", timeout=timeout) == "hidden":
+            page.cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True},
+                          session_id=page.sid, timeout=min(1.0, _remaining(expires)))
+            emulated = True
+    except Exception:
+        log.debug("Teams 标签暂时不能保持可读状态")
+    try:
+        return _read_channel(page, channel_id, scroll_rounds, budget_sec, known, deep,
+                             deadline=expires, team_id=team_id, progress=progress, checkpoint=checkpoint)
+    finally:
+        if emulated:
             try:
-                page.goto(CHANNEL_URL_FALLBACK + channel_id, timeout=40000)
+                page.cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": False},
+                              session_id=page.sid, timeout=.5)
             except Exception:
-                pass
-            st = _wait_for_channel(page, tries=16)
-            if st.get("launcher"):
-                _guard(page)          # guard 会点「改用 Web 应用」
-                st = _wait_for_channel(page, tries=10)
+                log.debug("Teams 浏览器连接已结束")
 
-    #  ② 空频道（消息区显示「欢迎加入…」）算成功，不必等到有消息
+
+def _read_channel(page, channel_id, scroll_rounds, budget_sec, known, deep, *,
+                  deadline, team_id, progress, checkpoint) -> dict:
+    """按频道 ID 定向读取一次。新版 Teams 使用团队内的侧栏入口。"""
+    from . import teams_guard
+
+    started = time.monotonic()
+    expires = min(started + budget_sec, deadline) if deadline is not None else started + budget_sec
+    readiness = min(expires, started + (12.0 if deep else 7.0))
+
+    def failed(reason: str, *, retryable: bool = True, need_login: bool = False) -> dict:
+        return {"ok": False, "reason": reason, "retryable": retryable, "need_login": need_login,
+                "posts": [], "nPosts": 0, "nReplies": 0,
+                "historyComplete": False, "historyLimited": True, "historyStop": "unavailable"}
+
+    def navigate(prefix: str) -> None:
+        remaining = min(2.5, readiness - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("频道导航超过时限")
+        page.goto(prefix + channel_id, wait_until="none", timeout=max(1, int(remaining * 1000)))
+
+    if cancelled():
+        return failed("已停止读取", retryable=False)
+    try:
+        opened = _open_channel_in_sidebar(page, channel_id, team_id, readiness)
+        if opened is None:
+            navigate(CHANNEL_URL)
+        elif not opened:
+            return failed("未在 Teams 团队内找到这个频道")
+    except Exception:
+        return failed("暂时无法打开 Teams 频道")
+
+    st = _wait_for_channel(page, deadline=readiness, channel_id=channel_id,
+                           require_selected=opened is True, stop=_CANCEL.wait)
+    if st.get("launcher") and not cancelled():
+        if not teams_guard.recover_from_launcher(page, quiet=True, deadline=readiness,
+                                                 fallback_home=False):
+            try:
+                navigate(CHANNEL_URL_FALLBACK)
+            except Exception:
+                return failed("Teams 频道暂时停在中转页")
+        st = _wait_for_channel(page, deadline=readiness, channel_id=channel_id,
+                               allow_launcher=False, stop=_CANCEL.wait)
+
+    if cancelled():
+        return failed("已停止读取", retryable=False)
+    if st.get("need_login"):
+        return failed("Teams 需要登录，请点左栏「打开」，登录后再更新",
+                      retryable=False, need_login=True)
+    if opened is True and not st.get("selectedId"):
+        return failed("Teams 未确认已选中该频道")
+    if _wrong_channel(st, channel_id):
+        return failed("页面仍停在另一个频道")
+    if st.get("visible") is False:
+        return failed("Teams 标签在后台，网页未加载可核对的频道历史")
     if st.get("empty"):
-        return {"ok": True, "posts": [], "nPosts": 0, "nReplies": 0,
-                "empty": True, "channel": st.get("selected", "")}
+        return {"ok": True, "posts": [], "nPosts": 0, "nReplies": 0, "empty": True,
+                "channel": st.get("selected", ""), "historyComplete": True,
+                "historyLimited": False, "historyStop": "start"}
+    if not st.get("msgs"):
+        return failed("频道消息区未在时限内就绪")
 
-    if (st.get("msgs") or 0) <= 0:
-        d = page.eval(JS_READ) or {}
-
-        #  ★ 一次没读到就重来一次 —— Teams 加载时间波动很大，
-        #    偶尔会「页面还在转圈」就超时了。实测有约 1/5 的频道会碰上，
-        #    重试一次基本都能救回来（不重试就会白丢一个频道的数据）。
-        if not d.get("ok") and not d.get("empty"):
-            log.debug("频道没读到（%s），再试一次", d.get("why"))
-            time.sleep(3)
-            try:
-                page.goto(CHANNEL_URL + channel_id, timeout=45000)
-            except Exception:
-                pass
-            st = _wait_for_channel(page, tries=18)
-            if st.get("empty"):
-                return {"ok": True, "posts": [], "nPosts": 0, "nReplies": 0,
-                        "empty": True, "channel": st.get("selected", "")}
-            d = page.eval(JS_READ) or {}
-
-        if d.get("empty"):
-            return {"ok": True, "posts": [], "nPosts": 0, "nReplies": 0,
-                    "empty": True, "channel": st.get("selected", "")}
-        if not d.get("ok"):
-            return {"ok": False,
-                    "reason": _fail_reason(page, d.get("why") or "读不到消息区"),
-                    "posts": [], "nPosts": 0, "nReplies": 0}
-
-    #  ③ 往上滚，累积。
-    #
-    #  ★★ 这一段是这一版修的重点，说明白为什么这么写 ——
-    #
-    #  旧写法有两个错：
-    #
-    #   ① 用 JS 赋 `scrollTop` 来滚（`JS_SCROLL_UP`）。
-    #      实测对 Teams 的虚拟列表**基本无效** ——
-    #      虚拟列表把「当前范围」记在自己的状态里，
-    #      赋 scrollTop 会被它覆盖回去。
-    #      → 改成 `teams_scroll.wheel_page()`（CDP 真滚轮，
-    #        `Input.dispatchMouseEvent`）。这条是通的。
-    #
-    #   ② 拿「scrollTop 有没有变小」当「滚动成功」的判据
-    #      （`if scr.get('atTop') or before == after: break`）。
-    #      这个判据**分不清两种情况**：
-    #        · 已经滚到最早了（正常结束）
-    #        · 这个容器压根不响应滚动（我们根本没动）
-    #      而且虚拟列表到顶时 scrollTop 未必是 0。
-    #      → 改成**只看内容**：连续 `STAGNANT_LIMIT` 轮
-    #        没有新消息才算到头。
-    #
-    #  ★ 为什么必须「边滚边读」：
-    #    虚拟列表会把滚出视口的消息**从 DOM 里回收掉**。
-    #    所以不能「先滚到底、再读一次」—— 那样只能读到最后一屏。
-    #    每一轮滚完立刻读、就地累积去重，才是对的。
-    seen: set = set()
-    posts: list[dict] = []
-    stagnant = 0
-    for _rnd in range(max(1, scroll_rounds)):
-        if time.time() - t0 > budget_sec:
+    posts: dict[str, dict] = {}
+    stop = "round-limit"
+    last_notice = started
+    last_count = 0
+    latest = False
+    latest_attempts = 0
+    newest_on_top = False
+    stable_top = None
+    stable_since = 0.0
+    top_samples = 0
+    previous_screen = None
+    parked = 0
+    attachment_sample = None
+    busy_screen = None
+    busy_since = 0.0
+    adaptive = True
+    expected_overlap = None
+    for round_index in range(max(1, scroll_rounds)):
+        timeout = min(1.5, expires - time.monotonic())
+        if cancelled():
+            stop = "cancelled"
             break
-        if _CANCEL.is_set():
-            log.info("收到停止请求，频道 %s 提前收工（已读 %d 条）",
-                     channel_id[:24], len(posts))
+        if timeout <= 0:
+            stop = "deadline"
+            break
+        try:
+            data = page.eval(JS_READ, timeout=timeout) or {}
+        except Exception:
+            data = {}
+        if not data.get("ok"):
+            stop = "read-error"
+            break
+        if opened is True and unquote(data.get("selectedId") or "") != unquote(channel_id):
+            stop = "channel-changed"
+            break
+        if data.get("visible") is False:
+            stop = "background-tab"
             break
 
-        #  先读当前这一屏
-        d = page.eval(JS_READ) or {}
-        if not d.get("ok"):
-            break
-        added = 0
-        screen_valid = 0          # 这一屏能算出稳定 key 的消息数
-        screen_known = 0          # 其中上次就抓过的
-        for m in d.get("posts") or []:
-            k = _msg_key(m)
-            if not k.strip("|"):
-                continue                       # 空消息不算数
-            screen_valid += 1
-            if known and k in known:
-                screen_known += 1
-            if k in seen:
+        timeline = data.get("timeline") or {}
+        position = timeline.get("position")
+        extent = timeline.get("extent")
+        direction = timeline.get("newestOnTop")
+        if not latest and direction is not None:
+            newest_on_top = direction
+        at_latest = position is None or extent is None or (
+            abs(position) <= 2 if newest_on_top else position >= extent - 2
+        )
+        # 同一个 Teams 标签会保留上次的滚动位置。先回到最新端，保证这次扫描不漏新帖。
+        if not latest and not at_latest:
+            if latest_attempts >= 3:
+                stop = "latest-unconfirmed"
+                break
+            if not latest_attempts:
+                teams_scroll.go_latest(page, expires, newest_on_top=newest_on_top)
+            else:
+                delta = -max(1, int(position + 24)) if newest_on_top else max(1, int(extent - position + 24))
+                if not teams_scroll.go_latest(page, expires, newest_on_top=newest_on_top):
+                    teams_scroll.wheel_page(page, dy=delta, deadline=expires)
+            latest_attempts += 1
+            if _CANCEL.wait(min(.4, max(0.0, expires - time.monotonic()))):
+                stop = "cancelled"
+                break
+            continue
+        latest = True
+
+        viewport_posts = data.get("posts") or []
+        if data.get("pendingFiles") and attachment_sample != position:
+            attachment_sample = position
+            if not _CANCEL.wait(min(.65, max(0.0, expires - time.monotonic()))):
+                try:
+                    timeout = min(1.0, expires - time.monotonic())
+                    refreshed = page.eval(JS_READ, timeout=timeout) if timeout > 0 else None
+                except Exception:
+                    refreshed = None
+                if refreshed and refreshed.get("ok") and (
+                    opened is not True or unquote(refreshed.get("selectedId") or "") == unquote(channel_id)
+                ):
+                    viewport_posts += refreshed.get("posts") or []
+        elif not data.get("pendingFiles"):
+            attachment_sample = None
+
+        screen: list[str] = []
+        sampled_ids = set()
+        for message in viewport_posts:
+            key = _msg_key(message)
+            if not key.strip("|"):
                 continue
-            seen.add(k)
-            posts.append(m)
-            added += 1
+            screen.append(key)
+            if message.get("messageId"):
+                sampled_ids.add(message["messageId"])
+            message["attachments"] = _read_post_attachments(message.get("attachments") or [])
+            if key in posts:
+                posts[key] = merge_posts([message], [posts[key]])[0]
+            else:
+                posts[key] = message
 
-        #  增量模式：整屏都是上次抓过的 → 已追上历史，直接收工。
-        #  （新消息在最下面；能读到一整屏旧消息，说明再往上只有更旧的。）
-        if known and screen_valid > 0 and screen_known == screen_valid:
-            log.debug("增量：整屏 %d 条都是旧消息，停（本轮新收 %d 条）",
-                      screen_valid, len(posts))
+        busy = bool(timeline.get("busy"))
+        if expected_overlap is not None and not busy:
+            if not expected_overlap.intersection(sampled_ids):
+                # 跳步后的列表未保留可验证的重叠。退回常规读取以消除可能跳过的区间。
+                expected_overlap = None
+                adaptive = False
+                latest, latest_attempts = False, 0
+                stable_top, top_samples = None, 0
+                previous_screen, parked = None, 0
+                stop = "overlap-unverified"
+                continue
+            expected_overlap = None
+        if not busy and expected_overlap is None and not deep and known and screen and all(key in known for key in screen):
+            stop = "overlap"
             break
 
-        if added == 0:
-            stagnant += 1
-            #  深度归档放宽到 6 轮：Teams 的虚拟列表在接近顶部时
-            #  有时要等两三屏才把更早的消息挂出来，阈值太小会提前收工。
-            limit = 6 if deep else STAGNANT_LIMIT
-            if stagnant >= limit:
+        now = time.monotonic()
+        if (progress or checkpoint) and len(posts) > last_count and (not last_count or now - last_notice >= 3):
+            if checkpoint:
+                checkpoint(list(posts.values()))
+            if progress:
+                progress(len(posts))
+            last_count, last_notice = len(posts), now
+
+        at_top = position is not None and (
+            position >= extent - 2 if newest_on_top else abs(position) <= 2
+        )
+        signature = (frozenset(screen), extent, round(position) if position is not None else None)
+        if busy:
+            if busy_screen != signature:
+                busy_screen, busy_since = signature, now
+            elif now - busy_since >= _HISTORY_BUSY_LIMIT_SEC:
+                stop = "loading-stalled"
                 break
         else:
-            stagnant = 0
+            busy_screen = None
 
-        #  再往里滚一屏（真滚轮）
-        rolled = teams_scroll.wheel_page(page)
-        if not rolled:
-            #  滚轮都发不出去 → 别在这儿耗时间，直接收尾
-            log.debug("滚轮发不出去，停止滚动（已收 %d 条）", len(posts))
+        if at_top and not busy and screen:
+            if signature != stable_top:
+                stable_top, stable_since, top_samples = signature, now, 1
+            else:
+                top_samples += 1
+            if top_samples >= 4 and now - stable_since >= 2.5:
+                stop = "start"
+                break
+        else:
+            stable_top, top_samples = None, 0
+
+        if not at_top and not busy and signature == previous_screen:
+            parked += 1
+            if parked >= 4:
+                stop = "scroll-blocked"
+                break
+        else:
+            parked = 0
+        previous_screen = signature
+
+        if round_index + 1 >= max(1, scroll_rounds):
             break
-        time.sleep(1.35)
+        if cancelled():
+            stop = "cancelled"
+            break
+        if not busy:
+            move = teams_scroll.toward_older(page, expires, newest_on_top=newest_on_top,
+                                             sampled_ids=sampled_ids if adaptive else ())
+            if not move:
+                stop = "scroll-blocked" if time.monotonic() < expires else "deadline"
+                break
+            if isinstance(move, dict) and (move.get("anchor") or move.get("jumped")):
+                expected_overlap = sampled_ids
+        if _CANCEL.wait(min(.85 if deep else .65, max(0.0, expires - time.monotonic()))):
+            stop = "cancelled"
+            break
 
-    #  滚动是「从新往旧」，反一下就接近时间顺序
-    posts.reverse()
-
-    #  ④ 收附件。
-    #
-    #  ★ 放在**滚完之后**单独做，而不是滚动循环里顺手收。
-    #    原因：附件卡要「滚进视口 + 真的绘制一次」才挂载，
-    #    在快速滚动的循环里做这件事会拖慢每一轮（实测每轮多 1.5 秒），
-    #    而且滚动中的视口一直在变，挂载状态不稳定。
-    #    滚完之后再专门收一遍，画面是静止的，成功率高得多。
-    #
-    #  ★★ 顺序很要紧：**先收附件，再 reverse**。
-    #     DOM 里的消息盒子是「上面旧下面新」，
-    #     而 collect_attachments() 给的 idx 就是**DOM 序号**，
-    #     所以要在 posts 还是 DOM 顺序时对号入座。
-    #     先 reverse 再挂 → 附件会挂到**对面**那条消息上（实测会错位）。
-    #
-    #  ★ 代价：虚拟列表会把滚出视口的消息回收掉，
-    #    所以滚完之后只有「当前这一屏」的附件能收到。
-    #    对 EC 频道够用（每天一两份名单，就在最近几条消息上）。
-    attach_note = ""
-    try:
-        alt = collect_attachments(page, quiet=True)
-        got = alt.get("items") or []
-        if got:
-            n_a = attach_to_posts(posts, got)
-            attach_note = f"收附件 {n_a} 个"
-            log.info("频道附件：%d 个（挂到 %d 条消息上）", len(got), n_a)
-        elif alt.get("note"):
-            attach_note = str(alt["note"])
-    except Exception as e:
-        log.debug("收附件失败：%s", e)
-        attach_note = f"收附件失败：{str(e)[:60]}"
-
-    #  滚动是「从新往旧」，反一下就接近时间顺序
-    posts.reverse()
-
-    return {
-        "ok": True,
-        "posts": posts,
-        "nPosts": len(posts),
-        "nReplies": sum(m.get("replyCount", 0) for m in posts),
-        "channel": st.get("selected", ""),
-        "attach_note": attach_note,
-    }
-
-
-def _wait_for_channel(page, tries: int = 14, gap: float = 1.2) -> dict:
-    """等频道内容就绪。
-
-    两种「就绪」都算数：
-      · 有消息（msgs > 0）
-      · 空频道提示（empty = true）—— 空频道本来就没消息，不该白等
-    """
-    last: dict = {}
-    for _ in range(tries):
-        try:
-            last = page.eval(JS_STATE) or {}
-        except Exception:
-            last = {}
-        if last.get("empty") or (last.get("msgs") or 0) > 0:
-            return last
-        if last.get("launcher"):
-            return last              # 交给调用方处理
-        time.sleep(gap)
-    return last
+    if not posts and stop == "background-tab":
+        return failed("Teams 标签在后台，网页未加载可核对的频道历史")
+    if not posts:
+        return {**failed("频道消息区暂时没有可读帖子", retryable=not cancelled()), "historyStop": stop}
+    messages = list(posts.values()) if newest_on_top else list(reversed(posts.values()))
+    if all(m.get("timestampMs") for m in messages):
+        messages.sort(key=lambda m: m["timestampMs"], reverse=True)
+    return {"ok": True, "posts": messages, "nPosts": len(messages),
+            "nReplies": sum(m.get("replyCount", 0) for m in messages),
+            "channel": st.get("selected", ""),
+            "historyComplete": stop == "start",
+            "historyLimited": stop not in {"start", "overlap"}, "historyStop": stop}
 
 
 # ══════════════════════════════════════════════════════════
 #  对外主入口
 # ══════════════════════════════════════════════════════════
 
-def _prev_posts_by_channel(prev: dict) -> dict[str, list]:
-    """上次抓取的 {频道 id: posts} 索引（增量/合并用）。"""
-    out: dict[str, list] = {}
-    for t in (prev or {}).get("teams") or []:
-        for c in t.get("channels") or []:
-            cid = c.get("id")
-            posts = c.get("posts")
-            if cid and isinstance(posts, list) and posts:
-                out[cid] = posts
-    return out
+def _acquire_crawl_page(progress, deadline, *, allow_catalog=False):
+    from . import teams_reader
+
+    page = teams_reader._get_page(deadline=deadline)
+    if cancelled():
+        return None, {"ok": True, "cancelled": True}
+    if page is None:
+        return None, {"ok": False, "retryable_connect": True,
+                      "reason": "Teams 浏览器连接超时，本地归档仍可查看"}
+    state = _ensure_teams_ready(page, progress, deadline=deadline, allow_catalog=allow_catalog)
+    if cancelled():
+        return None, {"ok": True, "cancelled": True}
+    if state == "ready" or (allow_catalog and state == "reauth"):
+        return page, None
+    if state in {"sign-in", "reauth"}:
+        return None, {"ok": False, "need_login": True,
+                      "reason": "Teams 需要登录，请点左栏「打开」，登录后再更新"}
+    return None, {"ok": False, "retryable_connect": True,
+                  "reason": "Teams 页面未在时限内就绪，本地归档仍可查看"}
+
+
+def _has_complete_history(channel: dict) -> bool:
+    return bool(channel.get("historyComplete") and channel.get("historyEvidence") == HISTORY_EVIDENCE)
+
+
+def _channel_work(teams: list[dict], previous: list[dict]) -> list:
+    """保留团队、频道和旧归档的对应关系，优先处理尚未完整归档的频道。"""
+    old = {(_team_key(team), _channel_key(channel)): channel
+           for team in previous for channel in team.get("channels") or []}
+    work = []
+    for team in teams:
+        for channel in team["channels"]:
+            if channel.get("id"):
+                prev = old.get((_team_key(team), _channel_key(channel)), {})
+                work.append((team, channel, prev))
+    return sorted(work, key=lambda item: (_has_complete_history(item[2]),
+                                         item[2].get("attemptedAt") or item[2].get("checkedAt") or ""))
+
+
+def _history_limits(previous: dict, rounds: int) -> tuple[int, int]:
+    """按已留存的尝试预算继续归档，兼容更新前已有大量帖子的部分记录。"""
+    seconds = previous.get("historyBudgetSec")
+    steps = previous.get("historyBudgetRounds")
+    if not isinstance(seconds, int) or seconds < DEEP_CHANNEL_BUDGET_SEC:
+        seconds = DEEP_CHANNEL_BUDGET_SEC
+        if previous.get("historyStop") in {"in-progress", "deadline", "read-error", "round-limit"}:
+            posts = previous.get("posts")
+            if isinstance(posts, list):
+                seconds = max(seconds, len(posts) * 2)
+    steps = steps if isinstance(steps, int) and steps >= DEEP_SCROLL_ROUNDS else DEEP_SCROLL_ROUNDS
+    factor = 2 if previous.get("historyBudgetHit") is True else 1
+    return (min(seconds * factor, DEEP_TOTAL_BUDGET_SEC),
+            min(max(rounds, steps * factor), DEEP_SCROLL_ROUNDS * 16))
+
+
+def _attempt_channel(page, team, channel, previous, rounds, deep, deadline, incremental,
+                     progress=None, checkpoint=None, *, history_limits=None, scoped_deadline=False):
+    started = time.monotonic()
+    remaining = max(0.0, deadline - started)
+    seconds = CHANNEL_BUDGET_SEC
+    if deep:
+        seconds, rounds = history_limits or _history_limits(previous, rounds)
+        channel.update(historyBudgetSec=seconds, historyBudgetRounds=rounds, historyBudgetHit=False)
+    budget = min(seconds, remaining)
+    posts = previous.get("posts") or []
+    known = {_msg_key(post) for post in posts} if incremental and _has_complete_history(previous) else None
+    team_id = team.get("id") or _team_name(team)
+    result = read_channel(page, channel["id"], scroll_rounds=rounds,
+                          budget_sec=budget, known=known or None, deep=deep, deadline=deadline,
+                          team_id=team_id, progress=progress, checkpoint=checkpoint)
+    if deep and result.get("historyStop") == "read-error" and time.monotonic() >= started + budget - .05:
+        # 最后一轮 CDP 请求也受时限约束。到时中断求值属于用完预算。
+        result["historyStop"] = "deadline"
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    if not cancelled():
+        channel["attemptedAt"] = now
+    if result.get("ok"):
+        _store_channel_result(channel, result, previous)
+    elif not cancelled():
+        channel.update(previous, error=result.get("reason") or "读取失败", stale=bool(posts),
+                       attemptedAt=now)
+    if deep:
+        stop = result.get("historyStop") or ""
+        reached_limit = not cancelled() and (
+            stop == "round-limit" or stop == "deadline" and (scoped_deadline or remaining >= seconds)
+        )
+        if _has_complete_history(channel):
+            reached_limit = False
+            channel.update(historyBudgetSec=DEEP_CHANNEL_BUDGET_SEC,
+                           historyBudgetRounds=DEEP_SCROLL_ROUNDS, historyBudgetHit=False)
+        else:
+            channel.update(historyBudgetSec=seconds, historyBudgetRounds=rounds, historyBudgetHit=reached_limit)
+        result["historyBudgetHit"] = reached_limit
+    return result
 
 
 def crawl_all(scroll_rounds: int = DEFAULT_SCROLL_ROUNDS,
               total_budget: int = TOTAL_BUDGET_SEC,
-              progress=None,
-              keep_posts: bool = True,
+              progress=None, keep_posts: bool = True,
               incremental: bool | None = None,
-              deep: bool = False) -> dict:
-    """全量抓取：所有团队 → 所有频道 → 所有（已渲染的）消息。
-
-    全程不需要用户操作。返回：
-        {ok, teams, nChannels, nPosts, nReplies, at, partial?}
-
-    增量模式（0.5.1，config.TEAMS_INCREMENTAL 控制，可用 incremental 覆盖）：
-      · 上次完整抓取过 → 每个频道滚到「整屏都是旧消息」就停，
-        没动静的频道几秒收工（原来最长 120 秒）；
-      · 抓完用 merge_posts 与上次缓存合并 —— 部分抓取、
-        单频道失败都不再丢历史（附件取并集）；
-      · 上次是 partial（到时间上限被截断）→ 自动退回全量。
-    """
+              deep: bool = False, reset_cancel: bool = True,
+              catalog_only: bool = False, phase=None, publish_catalog=None,
+              publish_channel=None, priority=None) -> dict:
+    """快路径复用目录。首次读取先发布目录，再用剩余预算收帖子。"""
     from . import teams_reader
 
     if deep:
-        #  深度归档：参数整体放宽，且不做增量提前收工
-        scroll_rounds = max(int(scroll_rounds), DEEP_SCROLL_ROUNDS)
-        total_budget = max(int(total_budget), DEEP_TOTAL_BUDGET_SEC)
-        incremental = False
-        log.info("深度归档模式：每频道最多 %d 轮 / 单频道 %ds / 总预算 %ds",
-                 scroll_rounds, DEEP_CHANNEL_BUDGET_SEC, total_budget)
-
+        scroll_rounds = max(scroll_rounds, DEEP_SCROLL_ROUNDS)
+        total_budget = max(total_budget, DEEP_TOTAL_BUDGET_SEC)
     if incremental is None:
         incremental = bool(getattr(config, "TEAMS_INCREMENTAL", True))
 
-    prev_posts: dict[str, list] = {}
-    if incremental:
-        prev = load()
-        if prev.get("partial"):
-            log.info("上次抓取被截断（partial），本次走全量")
-        else:
-            prev_posts = _prev_posts_by_channel(prev)
-            if prev_posts:
-                log.info("增量模式：%d 个频道有历史缓存", len(prev_posts))
-
-    def say(msg: str) -> None:
-        log.info(msg)
+    def say(message):
+        log.info("%s", message)
         if progress:
-            try:
-                progress(msg)
-            except Exception:
-                pass
+            progress(message)
 
-    clear_cancel()                 # 新一轮开始，清掉上次的停止请求
-    t0 = time.time()
-    page = teams_reader._get_page()          # noqa: SLF001（内部函数，同包使用）
-    if page is None:
-        return {"ok": False, "reason": "连不上 Teams 页面",
-                "teams": [], "nChannels": 0, "nPosts": 0, "nReplies": 0}
+    def start(name, label, deadline):
+        if phase:
+            phase(name, deadline)
+        say(label)
 
-    #  ── 阶段 0：登录态体检 ──
-    #  ★ 必须在枚举频道之前做 ★
-    #    以前不做这一步：会话掉了之后，17 个频道会逐个报 no-pane，
-    #    看起来像「频道结构读不懂」，实际是**整个 Teams 没登录**。
-    #    这里先确认一次，掉了就自己弹窗恢复，恢复不了就整次失败并说清楚。
-    if not _ensure_teams_ready(page, say):
-        return {"ok": False,
-                "reason": "需要重新登录 Teams（微软账号）：已自动打开窗口，"
-                          "登录完成后会自动继续",
-                "teams": [], "nChannels": 0, "nPosts": 0, "nReplies": 0,
-                "need_login": True}
+    if reset_cancel:
+        clear_cancel()
+    started = time.monotonic()
+    deadline = started + total_budget
+    previous = load()
+    old_teams = previous.get("teams") or []
+    cached = any(c.get("id") for t in old_teams for c in t.get("channels") or [])
+    connect_until = min(deadline, started + CONNECT_BUDGET_SEC)
+    start("connect", "正在连接 Teams…", connect_until)
+    page, error = _acquire_crawl_page(say, connect_until, allow_catalog=catalog_only)
+    log.info("Teams 连接阶段结束，耗时 %.2f 秒，已就绪=%s", time.monotonic() - started, bool(page))
+    if error:
+        return error
 
-    #  ── 阶段 1 ──
-    say("正在整理团队与频道…")
-    teams = enum_teams_and_channels(page, progress=progress)
-    n_ch = sum(len(t["channels"]) for t in teams)
-    if not teams:
-        return {"ok": False, "reason": "没读到任何团队",
-                "teams": [], "nChannels": 0, "nPosts": 0, "nReplies": 0}
-    say(f"共 {len(teams)} 个团队 / {n_ch} 个频道，开始读取消息…")
+    catalog_at = previous.get("catalogAt") or ""
+    catalog_partial = bool(previous.get("catalogPartial")) if catalog_at else True
+    if catalog_only or not cached:
+        catalog_started = time.monotonic()
+        catalog_until = min(deadline, catalog_started + CATALOG_BUDGET_SEC)
+        start("catalog", "正在读取团队与频道目录…", catalog_until)
+        teams = enum_teams_and_channels(page, say, catalog_until, old_teams)
+        log.info("Teams 目录阶段结束，耗时 %.2f 秒，已见 %d 个团队",
+                 time.monotonic() - catalog_started, len(teams))
+        if not teams:
+            return {"ok": cancelled(), "cancelled": cancelled(),
+                    "reason": "团队目录未在时限内出现，本地归档仍可查看"}
+        catalog_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        catalog_partial = cancelled() or any(t.get("catalog") != "all" for t in teams)
+        catalog = {**previous, "ok": True, "teams": teams, "cancelled": cancelled(),
+                   "catalogAt": catalog_at, "catalogPartial": catalog_partial,
+                   "nChannels": sum(len(t["channels"]) for t in teams)}
+        if catalog_only:
+            if not cancelled() and teams_reader.session_state(
+                page, deadline=time.monotonic() + .5
+            ) == "reauth":
+                catalog.update(need_login=True, reason="Teams 要求重新登录。点左栏「打开」后，使用网页上的「登录」")
+            return catalog
+        if publish_catalog and not publish_catalog(catalog):
+            return {"ok": False, "reason": "未能保存 Teams 缓存"}
+    else:
+        # 拷贝目录身份，避免旧帖子状态被当作本次读取结果。
+        teams = [dict(t, channels=[{"id": c.get("id"), "name": c.get("name")}
+                                   for c in t.get("channels") or []]) for t in old_teams]
 
-    #  ── 阶段 2 ──
-    n_done = 0
-    failed_ch: list = []          # [(team, channel, old_posts)] —— 留给补抓轮
-    for t in teams:
-        for ch in t["channels"]:
-            if _CANCEL.is_set():
-                say("已停止（已抓到的消息会保留）")
-                t["_partial"] = True
-                out = _finish(teams, page, partial=True)
-                out["cancelled"] = True
-                return out
-            if time.time() - t0 > total_budget:
-                say("已到时间上限，先收工，下次继续")
-                t["_partial"] = True
-                return _finish(teams, page, partial=True)
+    work = _channel_work(teams, old_teams)
+    if deep:
+        pending = [item for item in work if not _has_complete_history(item[2])]
+        if pending:
+            work = pending
+    posts_started = time.monotonic()
+    total = len(work)
+    source = "本地目录" if cached else "刚读取的目录"
+    start("posts", f"从{source}读取 {total} 个频道的帖子…", None if deep else deadline)
+    failed = []
+    need_login = False
+    done = 0
+    attempted = []
 
-            n_done += 1
-            #  增量抓取：把上次这个频道的消息 key 交给 read_channel，
-            #  滚到「整屏都是旧消息」它就提前收工。
-            old_posts = prev_posts.get(ch["id"]) or []
-            known = None
-            if old_posts:
-                ks = {_msg_key(m) for m in old_posts if isinstance(m, dict)}
-                ks = {k for k in ks if k.strip("|")}
-                known = ks or None
-            r = read_channel(
-                page, ch["id"], scroll_rounds=scroll_rounds,
-                budget_sec=(DEEP_CHANNEL_BUDGET_SEC if deep
-                            else CHANNEL_BUDGET_SEC),
-                known=known, deep=deep)
-            if r.get("ok"):
-                new_posts = r.get("posts") or []
-                n_new = len(new_posts)
-                #  ★ 与上次缓存合并：部分抓取不丢历史，附件取并集。
-                ch["posts"] = merge_posts(new_posts, old_posts) if old_posts else new_posts
-                ch["nPosts"] = len(ch["posts"])
-                ch["nReplies"] = sum(int(m.get("replyCount") or 0)
-                                     for m in ch["posts"])
-                n_merged = len(ch["posts"]) - n_new
-                if r.get("empty") and not old_posts:
-                    say(f"[{n_done}/{n_ch}] {t['name']} / {ch['name']}（空）")
-                elif n_merged > 0:
-                    say(f"[{n_done}/{n_ch}] {t['name']} / {ch['name']}"
-                        f"  新收 {n_new} 帖，合并历史后共 {ch['nPosts']} 帖"
-                        f" {ch['nReplies']} 回复")
-                else:
-                    say(f"[{n_done}/{n_ch}] {t['name']} / {ch['name']}"
-                        f"  {ch['nPosts']} 帖 {ch['nReplies']} 回复")
-            else:
-                #  ★ 0.5.1：读失败的频道不再清零 —— 有历史就保留（标 stale）。
-                if old_posts:
-                    ch["posts"] = old_posts
-                    ch["nPosts"] = len(old_posts)
-                    ch["nReplies"] = sum(int(m.get("replyCount") or 0)
-                                         for m in old_posts)
-                    ch["stale"] = True
-                else:
-                    ch["posts"] = []
-                    ch["nPosts"] = 0
-                    ch["nReplies"] = 0
-                ch["error"] = r.get("reason") or "读取失败"
-                failed_ch.append((t, ch, old_posts))
-                say(f"[{n_done}/{n_ch}] {t['name']} / {ch['name']}"
-                    f"  ✗ {ch['error']}"
-                    + ("（保留上次数据，稍后补抓）" if old_posts
-                       else "（稍后补抓）"))
+    def attempt(item, label):
+        team, channel, old_channel = item
+        say(label)
+        checkpoint = _partial_channel_saver(team, channel, old_channel, publish_channel) if deep else None
+        result = _attempt_channel(
+            page, team, channel, old_channel, scroll_rounds, deep, deadline, bool(incremental),
+            progress=(lambda count: progress(f"{label} · 已读 {count} 条帖子")) if progress else None,
+            checkpoint=checkpoint,
+        )
+        if publish_channel and (result.get("ok") or not cancelled()) and not publish_channel(team, channel):
+            return None
+        return result
 
-    # ══════════ 阶段 3：补抓失败的频道 ══════════
-    #  ★ 为什么必须有这一轮 ★
-    #    Teams 是单页应用，抓取途中会偶发「页面空白 / 掉登录」这种**瞬时**状态。
-    #    一个频道因为瞬时状态被判失败，用户就得自己再点一次按钮 ——
-    #    那是把程序的问题转嫁给用户。
-    #
-    #    这一轮在浏览器已经热起来之后统一重试，绝大多数都能救回来。
-    #    仍然失败的，才如实留在 error 里（并保留上次数据，不丢东西）。
-    if failed_ch:
-        say(f"补抓 {len(failed_ch)} 个失败频道…")
-        saved = 0
-        for t, ch, old_posts in failed_ch:
-            if time.time() - t0 > total_budget + 420:
-                say("补抓时间到上限，剩余频道下次再取")
+    while work and not cancelled() and _remaining(deadline):
+        target = priority() if priority else None
+        index = next((i for i, (t, c, _) in enumerate(work)
+                      if (_team_key(t), _channel_key(c)) == target), 0)
+        item = work.pop(index)
+        attempted.append(item)
+        label = f"正在{'归档' if deep else '读取'}频道 {done + 1}/{total}"
+        result = attempt(item, label)
+        if result is None:
+            return {"ok": False, "reason": "未能保存 Teams 缓存"}
+        done += 1
+        if result.get("need_login"):
+            need_login = True
+            say("Teams 会话需要登录，已收取的帖子将保留")
+            break
+        if result.get("historyBudgetHit") or (not result.get("ok") and result.get("retryable", True)) or (
+            deep and result.get("historyStop") in {"loading-stalled", "read-error"}
+        ):
+            team, channel, _ = item
+            budget_stop = result.get("historyStop") if result.get("historyBudgetHit") else ""
+            failed.append(((team, channel, dict(channel)), budget_stop))
+
+    if done == total and not need_login:
+        for index, (item, budget_stop) in enumerate(failed, 1):
+            if cancelled() or not _remaining(deadline):
                 break
-            r2 = read_channel(
-                page, ch["id"], scroll_rounds=scroll_rounds,
-                budget_sec=(DEEP_CHANNEL_BUDGET_SEC if deep
-                            else CHANNEL_BUDGET_SEC),
-                known=None,                    # 补抓不做增量提前收工
-                deep=deep)
-            if r2.get("ok"):
-                new_posts = r2.get("posts") or []
-                ch["posts"] = (merge_posts(new_posts, old_posts)
-                               if old_posts else new_posts)
-                ch["nPosts"] = len(ch["posts"])
-                ch["nReplies"] = sum(int(m.get("replyCount") or 0)
-                                     for m in ch["posts"])
-                ch.pop("error", None)
-                ch.pop("stale", None)
-                saved += 1
-                say(f"  补抓成功 {t['name']} / {ch['name']}"
-                    f"  {ch['nPosts']} 帖 {ch['nReplies']} 回复")
-            else:
-                ch["error"] = r2.get("reason") or ch.get("error") or "读取失败"
-                say(f"  补抓仍失败 {t['name']} / {ch['name']}：{ch['error']}")
-        if saved:
-            say(f"补抓完成：救回 {saved}/{len(failed_ch)} 个频道")
+            if budget_stop:
+                prior = item[2]
+                seconds, rounds = _history_limits(prior, scroll_rounds)
+                if budget_stop == "deadline" and min(seconds, _remaining(deadline)) <= prior["historyBudgetSec"]:
+                    continue
+                if budget_stop == "round-limit" and rounds <= prior["historyBudgetRounds"]:
+                    continue
+            result = attempt(item, f"正在补读频道 {index}/{len(failed)}")
+            if result is None:
+                return {"ok": False, "reason": "未能保存 Teams 缓存"}
+            if result.get("need_login"):
+                need_login = True
+                break
 
-    return _finish(teams, page, partial=False)
+    incomplete = cancelled() or done < total or not total or any(
+        channel.get("error") or not _has_complete_history(channel)
+        for _, channel, _ in attempted
+    )
+    log.info("Teams 帖子阶段结束，耗时 %.2f 秒，已尝试 %d/%d 个频道",
+             time.monotonic() - posts_started, done, total)
+    start("save", "正在保存 Teams 归档…", None)
+    result = _finish(teams, incomplete, catalog_at, catalog_partial)
+    if need_login:
+        result.update(need_login=True, reason="Teams 需要登录，请点左栏「打开」，登录后再更新")
+    return result
 
 
-def _finish(teams: list[dict], page, partial: bool) -> dict:
-    """收尾：回首页 + 汇总。"""
-    try:
-        page.goto(HOME_URL, timeout=30000)
-    except Exception:
-        pass
-    _guard(page)
+def _store_channel_result(channel: dict, result: dict, previous: dict) -> None:
+    posts = merge_posts(result.get("posts") or [], previous.get("posts") or [])
+    channel.update(posts=posts, nPosts=len(posts),
+                   nReplies=sum(len(p.get("replies") or []) for p in posts))
+    if "historyComplete" in result:
+        stop = result.get("historyStop") or ""
+        complete = bool(result["historyComplete"] or
+                        _has_complete_history(previous) and stop == "overlap")
+        channel.update(historyComplete=complete, historyLimited=not complete, historyStop=stop)
+        channel["historyEvidence"] = HISTORY_EVIDENCE if complete else ""
+        channel["historyAt"] = (
+            time.strftime("%Y-%m-%d %H:%M:%S") if complete else previous.get("historyAt") or ""
+        )
+    if not cancelled():
+        channel.update(checkedAt=time.strftime("%Y-%m-%d %H:%M:%S"),
+                       empty=bool(result.get("empty")))
+        channel.pop("error", None)
+        channel.pop("stale", None)
 
-    n_posts = sum(c.get("nPosts", 0)
-                  for t in teams for c in t["channels"])
-    n_replies = sum(c.get("nReplies", 0)
-                    for t in teams for c in t["channels"])
+
+def _partial_channel_saver(team, channel, previous, publish_channel):
+    """长频道分批写盘，应用退出后仍可查看已收取的部分。"""
+    if not publish_channel:
+        return None
+    next_write = 0.0
+
+    def save_partial(posts):
+        nonlocal next_write
+        if time.monotonic() < next_write:
+            return
+        partial = dict(channel)
+        _store_channel_result(partial, {"posts": posts, "historyComplete": False,
+                                        "historyStop": "in-progress"}, previous)
+        if not publish_channel(team, partial):
+            raise OSError("未能保存 Teams 缓存")
+        next_write = time.monotonic() + 9
+
+    return save_partial
+
+
+def refresh_channel(team_key: str, channel_key: str, rounds: int, progress, phase=None,
+                    deep=False, publish_channel=None) -> dict:
+    """首次打开补齐这个频道，已有完整归档则读取与旧缓存重叠的新内容。"""
+    archive = load()
+    team = next((t for t in archive.get("teams") or [] if _team_key(t) == team_key), {})
+    channel = next((c for c in team.get("channels") or []
+                    if _channel_key(c) == channel_key), {})
+    if not channel.get("id"):
+        return {"ok": False, "reason": "还没有该频道的来源 ID，请先收取团队与频道"}
+    connect_until = time.monotonic() + CONNECT_BUDGET_SEC
+    if phase:
+        phase("connect", connect_until)
+    page, error = _acquire_crawl_page(progress, connect_until)
+    if error:
+        return error
+    previous = dict(channel)
+    full = bool(deep or not _has_complete_history(previous))
+    history_limits = _history_limits(previous, rounds) if full else None
+    deadline = time.monotonic() + (history_limits[0] if full else CHANNEL_BUDGET_SEC)
+    if phase:
+        phase("posts", None if full else deadline)
+    label = "正在归档完整频道历史" if full else "正在更新频道新帖"
+    progress(label)
+
+    def count_progress(count):
+        progress(f"{label} · 已读 {count} 条帖子")
+
+    checkpoint = _partial_channel_saver(team, channel, previous, publish_channel) if full else None
+    result = _attempt_channel(page, team, channel, previous, rounds, full,
+                              deadline if full else deadline - 1.5, not full,
+                              progress=count_progress, checkpoint=checkpoint,
+                              history_limits=history_limits, scoped_deadline=full)
+    if not result.get("ok") and result.get("retryable", True) and not (
+        cancelled() or result.get("need_login") or not _remaining(deadline)
+    ):
+        progress("首次读取失败，正在重试")
+        result = _attempt_channel(page, team, channel, previous, rounds, full, deadline,
+                                  not full, progress=count_progress, checkpoint=checkpoint,
+                                  history_limits=history_limits, scoped_deadline=full)
+    if phase:
+        phase("save", None)
+    archive.pop("recovered", None)
+    if not save(archive):
+        return {"ok": False, "reason": "未能保存 Teams 缓存"}
+    return {"ok": bool(result.get("ok")) or cancelled(), "cancelled": cancelled(),
+            "need_login": bool(result.get("need_login")),
+            "partial": not _has_complete_history(channel),
+            "historyComplete": _has_complete_history(channel),
+            "reason": result.get("reason") or "", "nPosts": len(channel.get("posts") or [])}
+
+
+def _finish(teams: list[dict], partial: bool, catalog_at: str, catalog_partial: bool) -> dict:
+    """汇总本轮已读内容。浏览器留在当前页供下一次操作复用。"""
     return {
         "ok": True,
         "partial": partial,
+        "cancelled": cancelled(),
         "teams": teams,
         "nTeams": len(teams),
         "nChannels": sum(len(t["channels"]) for t in teams),
-        "nPosts": n_posts,
-        "nReplies": n_replies,
+        "nPosts": sum(c.get("nPosts", 0) for t in teams for c in t["channels"]),
+        "nReplies": sum(c.get("nReplies", 0) for t in teams for c in t["channels"]),
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "catalogAt": catalog_at,
+        "catalogPartial": catalog_partial,
     }
 
 
@@ -1797,19 +2064,50 @@ def _finish(teams: list[dict], page, partial: bool) -> dict:
 CRAWL_FILE = config.DATA_DIR / "teams_crawl.json"
 
 
-def save(d: dict) -> None:
-    """原子写入全量抓取结果（含 EC 名单正文，丢了没法重抓）。
+def save(d: dict, *, refresh: bool = False) -> bool:
+    """原子写入归档，并保留已有历史。"""
+    if d.get("ok") is False:
+        return False
+    with _CACHE_LOCK:
+        old = load()
+        combined = _merge_crawls(d, old, refresh=refresh)
+        combined.pop("recovered", None)
+        combined.pop("unreadable", None)
+        for field in ("need_login", "reason", "cancelled"):
+            combined.pop(field, None)
+        if old.get("recovered"):
+            # 主文件损坏时保留仍可用的 .bak。
+            return store.write_json_atomic(CRAWL_FILE, combined, backup=False)
+        return store.write_json_atomic(CRAWL_FILE, combined)
 
-    ★ 以前是 `CRAWL_FILE.write_text(...)`：写一半被杀进程 / 断电就留下
-      截断的 JSON，下次 load() 兜成空 → 再 save() 把这个空写回去，
-      121 KB 的 Teams 历史（连同 EC 名单）就永久没了。
-      现在走 store.write_json_atomic：临时文件 + .bak + os.replace。
-    """
-    try:
-        config.ensure_dirs()
-        store.write_json_atomic(CRAWL_FILE, d)
-    except Exception as e:
-        log.warning("存全量抓取结果失败：%s", e)
+
+def save_channel_checkpoint(team: dict, channel: dict) -> bool:
+    """逐频道保存收取成果，保留目录顺序及其他频道的归档。"""
+    with _CACHE_LOCK:
+        archive = _load_archive()
+        target = next((t for t in archive.get("teams") or []
+                       if _team_key(t) == _team_key(team)), None)
+        if target is None:
+            return False
+        channels = target.get("channels") or []
+        for index, saved in enumerate(channels):
+            if _channel_key(saved) == _channel_key(channel):
+                checkpoint = {**saved, **channel}
+                if "posts" in saved or "posts" in channel:
+                    posts = merge_posts(channel.get("posts") or [], saved.get("posts") or [])
+                    checkpoint.update(posts=posts, nPosts=len(posts),
+                                      nReplies=sum(len(post.get("replies") or []) for post in posts))
+                if channel.get("checkedAt") and not channel.get("error"):
+                    checkpoint.pop("error", None)
+                    checkpoint.pop("stale", None)
+                channels[index] = checkpoint
+                break
+        else:
+            return False
+        recovered = archive.pop("recovered", False)
+        archive.pop("unreadable", None)
+        archive.update(ok=True, partial=True, at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        return store.write_json_atomic(CRAWL_FILE, archive, backup=not recovered)
 
 
 _merge_warned = False
@@ -1828,53 +2126,77 @@ def _count_posts(d: dict) -> int:
     return n
 
 
-def _merge_crawls(new: dict, old: dict) -> dict:
-    """把旧的（更丰富的）缓存并回新的。
-
-    合并规则与增量抓取一致：
-      · 团队按 id（没有 id 时按名字）对齐，新的在前、旧的补在后面
-      · 频道同理
-      · 同一频道的消息用 merge_posts —— 新的优先，旧的补历史，附件取并集
-      · 计数按合并后的实际条数重算，避免显示旧的 nPosts
-    """
-    def key_of(x: dict, *names: str) -> str:
-        for n in names:
-            v = (x.get(n) or "")
-            if v:
-                return str(v)
+def _team_name(team: dict) -> str:
+    name = (team.get("name") or "").strip()
+    if name.startswith("（未命名团队") or name in ("（团队名缺失）", "未标注团队"):
         return ""
+    return name
 
-    out = dict(new)
-    n_teams = {key_of(t, "id", "name"): t for t in (new.get("teams") or [])}
 
-    for t in (old.get("teams") or []):
-        tk = key_of(t, "id", "name")
-        if not tk:
+def _team_key(team: dict) -> str:
+    if team.get("id"):
+        return f"id:{team['id']}"
+    name = _team_name(team)
+    if name:
+        return f"name:{name}"
+    first_id = min((c["id"] for c in team.get("channels") or [] if c.get("id")), default="")
+    return f"channel:{first_id}" if first_id else ""
+
+
+def _channel_key(channel: dict) -> str:
+    if channel.get("id"):
+        return f"id:{channel['id']}"
+    return f"name:{channel.get('name') or ''}"
+
+
+def _merge_crawls(new: dict, old: dict, *, refresh: bool = False) -> dict:
+    """合并按 ID 区分的团队、频道和历史帖子。"""
+    groups = [dict(t, channels=[dict(c) for c in t.get("channels") or []])
+              for t in new.get("teams") or []]
+    for previous in old.get("teams") or []:
+        same_id = [t for t in groups if _team_key(t) == _team_key(previous)]
+        known_channels = {c["id"] for c in previous.get("channels") or [] if c.get("id")}
+        matches = same_id or [
+            t for t in groups if
+            (not t.get("id") or not previous.get("id")) and
+            ((bool(_team_name(t)) and _team_name(t) == _team_name(previous))
+             or any(c.get("id") in known_channels for c in t["channels"]))
+        ]
+        if len(matches) != 1:
+            channels = [dict(c, stale=True) if refresh else dict(c)
+                        for c in previous.get("channels") or []]
+            groups.append(dict(previous, channels=channels))
             continue
-        tgt_t = n_teams.get(tk)
-        if tgt_t is None:
-            n_teams[tk] = t
-            continue
-        n_chans = {key_of(c, "id", "name"): c
-                   for c in (tgt_t.get("channels") or [])}
-        for c in (t.get("channels") or []):
-            ck = key_of(c, "id", "name")
-            if not ck:
+        target = matches[0]
+        target["id"] = target.get("id") or previous.get("id") or ""
+        target["name"] = _team_name(target) or _team_name(previous)
+        if previous.get("catalogCheckedAt"):
+            target.setdefault("catalogCheckedAt", previous["catalogCheckedAt"])
+        channels = {_channel_key(c): c for c in target["channels"]}
+        for c in previous.get("channels") or []:
+            key = _channel_key(c)
+            if key not in channels:
+                channels[key] = dict(c, stale=True) if refresh else dict(c)
                 continue
-            tgt_c = n_chans.get(ck)
-            if tgt_c is None:
-                n_chans[ck] = c
-                continue
-            merged = merge_posts(tgt_c.get("posts") or [],
-                                 c.get("posts") or [])
-            tgt_c["posts"] = merged
-            tgt_c["nPosts"] = len(merged)
-            tgt_c["nReplies"] = sum(len(p.get("replies") or [])
-                                    for p in merged)
-        tgt_t["channels"] = list(n_chans.values())
-
-    out["teams"] = list(n_teams.values())
-    return out
+            current = channels[key]
+            if not refresh and "posts" not in current and "error" not in current and not current.get("checkedAt"):
+                current = channels[key] = {**c, **current}
+            posts = merge_posts(current.get("posts") or [], c.get("posts") or [])
+            current.update(posts=posts, nPosts=len(posts),
+                           nReplies=sum(len(p.get("replies") or []) for p in posts))
+            current["name"] = current.get("name") or c.get("name") or ""
+            for field in ("historyLimited", "historyComplete", "historyAt", "historyStop", "historyEvidence",
+                          "historyBudgetSec", "historyBudgetRounds", "historyBudgetHit"):
+                if field in c:
+                    current.setdefault(field, c[field])
+            if c.get("attemptedAt"):
+                current.setdefault("attemptedAt", c["attemptedAt"])
+            if not current.get("checkedAt"):
+                current["checkedAt"] = c.get("checkedAt") or ""
+                if refresh:
+                    current["stale"] = True
+        target["channels"] = list(channels.values())
+    return {**new, "teams": groups}
 
 def load() -> dict:
     """读取全量抓取结果。
@@ -1883,6 +2205,11 @@ def load() -> dict:
       以前无论哪种失败都静默返回空 dict —— 调用方分不清
       「真的没有数据」和「文件坏了」，后者会被随后的 save() 固化成空。
     """
+    with _CACHE_LOCK:
+        return _load_archive()
+
+
+def _load_archive() -> dict:
     bak = CRAWL_FILE.with_name(CRAWL_FILE.name + ".bak")
     main_d = None
     bak_d = None
@@ -1905,8 +2232,13 @@ def load() -> dict:
     if main_d is None:
         if bak_d is not None:
             log.warning("teams_crawl.json 损坏，已从 .bak 恢复读取")
-            return bak_d
-        return {"teams": [], "at": ""}
+            return {**bak_d, "recovered": True}
+        return {"teams": [], "at": "", "unreadable": CRAWL_FILE.exists() or bak.exists()}
+    if not (main_d.get("at") or main_d.get("teams")) and bak_d and (
+        bak_d.get("at") or bak_d.get("teams")
+    ):
+        log.warning("主归档没有有效快照，正在查看 Teams 备份")
+        return {**bak_d, "recovered": True}
 
     #  ★ 主文件"少得多"时用 .bak 补回来 ★
     #    写入是原子的，所以文件不会坏；但部分抓取会把主文件写瘦，
@@ -1915,7 +2247,9 @@ def load() -> dict:
     if bak_d is not None:
         n_main = _count_posts(main_d)
         n_bak = _count_posts(bak_d)
-        if n_bak - n_main >= 5 and n_main * 2 < n_bak:
+        if (main_d.get("partial") and n_main < n_bak) or (
+            n_bak - n_main >= 5 and n_main * 2 < n_bak
+        ):
             try:
                 merged = _merge_crawls(main_d, bak_d)
                 #  只提示一次：load() 每次渲染都会调，逐次刷屏没有意义
@@ -2098,8 +2432,18 @@ def _split_terms(keyword: str) -> list[str]:
     return [x for x in _re.split(r"[\s,，、;；]+", k) if x]
 
 
+def _post_time(post: dict) -> datetime | None:
+    epoch = post.get("timestampMs")
+    if isinstance(epoch, int) and 10**12 <= epoch < 10**13:
+        try:
+            return datetime.fromtimestamp(epoch / 1000)
+        except (OSError, OverflowError, ValueError):
+            pass
+    return None
+
+
 def all_messages(keyword: str = "", date: str = "",
-                 channel: str = "", team: str = "") -> list[dict]:
+                 channel: str = "", team: str = "", *, data: dict | None = None) -> list[dict]:
     """从本地缓存里筛消息（不联网）。
 
     每条消息都会补上界面需要的派生字段：
@@ -2114,7 +2458,7 @@ def all_messages(keyword: str = "", date: str = "",
     channel  频道名包含该串
     team     团队名包含该串
     """
-    d = load()
+    d = load() if data is None else data
     #  读的时候顺手洗一遍 —— 老缓存里可能烤着反应区的噪音
     #  （见 _clean_junk 的说明：修抓取逻辑只管以后，读的时候洗才立刻见效）
     _clean_tree(d)
@@ -2129,7 +2473,7 @@ def all_messages(keyword: str = "", date: str = "",
 
     out: list[dict] = []
     for t in d.get("teams") or []:
-        tname = t.get("name") or ""
+        tname = _team_name(t)
         if tm_f and tm_f not in tname.lower():
             continue
         for c in t.get("channels") or []:
@@ -2142,23 +2486,31 @@ def all_messages(keyword: str = "", date: str = "",
                     #  多词：每一个词都要出现在这条消息里（AND）
                     if not all(t in blob for t in terms):
                         continue
-                if dt and not _date_hit(m.get("time") or "", dt):
-                    continue
+                posted = _post_time(m)
+                iso = posted.date().isoformat() if posted else _time_to_iso(m.get("time") or "", year)
+                time_label = posted.strftime("%Y-%m-%d %H:%M") if posted else (m.get("time") or "").strip()
+                if dt:
+                    match_time = f"{posted.month}/{posted.day} {posted:%H:%M}" if posted else time_label
+                    matched = iso == dt if re.fullmatch(r"\d{4}-\d{2}-\d{2}", dt) else _date_hit(match_time, dt)
+                    if not matched:
+                        continue
 
                 row = dict(m)
                 row["team"] = tname
                 row["channel"] = cname
                 row["teamId"] = t.get("id") or ""
                 row["channelId"] = c.get("id") or ""
+                row["teamKey"] = _team_key(t)
+                row["channelKey"] = _channel_key(c)
                 #  派生字段
-                iso = _time_to_iso(m.get("time") or "", year)
                 row["date"] = iso or "未标注日期"
-                row["timeLabel"] = (m.get("time") or "").strip()
+                row["timeLabel"] = time_label
                 row["kind"] = _kind_of(row)      # ★ 传 row（它才有 channel）
                 out.append(row)
 
-    #  日期新的排前面（能解析出来的按解析值，解析不了的排在最后）
-    out.sort(key=lambda m: _time_sort_key(m.get("time") or ""), reverse=True)
+    out.sort(key=lambda m: (m["date"] if m["date"] != "未标注日期" else "",
+                            _time_sort_key(m["timeLabel"])[-1],
+                            m["timestampMs"] if isinstance(m.get("timestampMs"), int) else 0), reverse=True)
     return out
 
 
@@ -2298,27 +2650,45 @@ def _time_sort_key(ts: str) -> tuple:
     return (0, 0, 0, 0)
 
 
-def stats() -> dict:
+def stats(data: dict | None = None) -> dict:
     """本地缓存的概览（给界面显示用）。"""
-    d = load()
+    d = load() if data is None else data
     teams = d.get("teams") or []
-    n_posts = sum(c.get("nPosts", 0) for t in teams for c in t["channels"])
-    n_replies = sum(c.get("nReplies", 0) for t in teams for c in t["channels"])
+    n_posts = _count_posts(d)
+    n_replies = sum(len(p.get("replies") or []) for t in teams
+                    for c in t.get("channels") or [] for p in c.get("posts") or [])
     return {
         "at": d.get("at") or "",
+        "ready": bool(teams),
+        "catalogAt": d.get("catalogAt") or "",
+        "catalogPartial": bool(d.get("catalogPartial")),
+        "partial": bool(d.get("partial")),
+        "recovered": bool(d.get("recovered")),
+        "unreadable": bool(d.get("unreadable")),
         "nTeams": len(teams),
         "nChannels": sum(len(t.get("channels") or []) for t in teams),
         "nPosts": n_posts,
         "nReplies": n_replies,
         "teams": [{
-            "name": t.get("name") or "",
+            "name": _team_name(t),
             "id": t.get("id") or "",
+            "key": _team_key(t),
+            "error": t.get("error") or "",
+            "catalog": t.get("catalog") or "",
             "channels": [{
                 "name": c.get("name") or "",
                 "id": c.get("id") or "",
-                "nPosts": c.get("nPosts", 0),
+                "key": _channel_key(c),
+                "nPosts": len(c.get("posts") or []),
                 "nReplies": c.get("nReplies", 0),
                 "error": c.get("error") or "",
+                "checkedAt": c.get("checkedAt") or "",
+                "stale": bool(c.get("stale")),
+                "empty": bool(c.get("empty")),
+                "historyLimited": bool(c.get("historyLimited")),
+                "historyComplete": _has_complete_history(c),
+                "historyAt": c.get("historyAt") or "",
+                "historyStop": c.get("historyStop") or "",
             } for c in (t.get("channels") or [])],
         } for t in teams],
     }

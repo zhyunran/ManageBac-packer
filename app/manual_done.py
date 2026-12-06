@@ -183,15 +183,18 @@ def clear_all() -> int:
 # ---------------------------------------------------------------- 应用
 
 def apply(tasks) -> int:
-    """把标记应用到任务列表（**就地修改**）。返回命中条数。
+    """就地应用完成状态，返回当前生效的手动标记数。
 
-    * 命中 → completed=True, manual=True
-    * 原本标记过但现在已撤销 → 恢复为「按提交/成绩判定」
+    学校确认提交或评分后，已存的手动标记暂不生效。
     """
     with _lock:
         d = dict(_load_nolock())
     n = 0
     for t in tasks or []:
+        if t.graded or t.submitted:
+            t.manual = False
+            t.completed = True
+            continue
         k = key_for(getattr(t, "url", ""), getattr(t, "title", ""),
                     getattr(t, "course", ""))
         if k and k in d:
@@ -199,8 +202,6 @@ def apply(tasks) -> int:
             t.completed = True
             n += 1
         elif getattr(t, "manual", False):
-            # 撤销过 → 回到原始规则
             t.manual = False
-            t.completed = bool(getattr(t, "submitted", False)
-                               or getattr(t, "graded", False))
+            t.completed = False
     return n

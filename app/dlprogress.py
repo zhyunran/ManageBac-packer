@@ -107,12 +107,13 @@ def begin(total_files: int = 1) -> bool:
         return True
 
 
-def file_begin(name: str, size: int = 0) -> None:
-    """开始下载一个文件。index 自动 +1，total 不够就补上。"""
+def file_begin(name: str, size: int = 0, *, advance: bool = True) -> None:
+    """开始下载文件。重试同一文件时重置字节进度。"""
     with _LOCK:
         if not _STATE["running"]:
             return
-        _STATE["index"] += 1
+        if advance:
+            _STATE["index"] += 1
         if _STATE["total"] < _STATE["index"]:
             _STATE["total"] = _STATE["index"]
         _STATE["name"] = str(name or "")
@@ -157,7 +158,6 @@ def end(ok: bool = True, error: str = "") -> None:
         _STATE.update(running=False, finished_at=_now(),
                       ok=bool(ok), error=error or "")
         _SAMPLES.clear()
-        _INFLIGHT.clear()
 
 
 def abort_if_idle() -> None:

@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -58,87 +60,63 @@ def write_json_atomic(path, payload, *, backup: bool = True,
       下次启动读到截断文件又会被 except 兜成空，然后把这个空写回去 ——
       数据就这么静默没了（teams_crawl.json 的 121KB 历史就是这么暴露的）。
 
-      做法：先写同目录临时文件 → 备份现有文件 → `os.replace` 原子替换。
-      同目录很重要：跨盘的 replace 不是原子的。
+      新内容和备份分别写到同目录临时文件。发布新内容前保留当前文件，
+      这样读取者在替换失败时仍能读取上一次保存的内容。
 
     backup=False 时不留 .bak（用于可重算的临时产物）。
     compact=True 时输出紧凑 JSON（给浏览器 Preferences 这类
     原本就是紧凑格式的文件用，避免把文件撑大）。
     """
     p = Path(path)
-    ok = False
-    tmp = None
+    suffix = f"tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp = p.parent / f"{p.name}.{suffix}"
+    backup_file = p.parent / f"{p.name}.bak"
+    backup_tmp = p.parent / f"{backup_file.name}.{suffix}"
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         if compact:
             text = json.dumps(payload, ensure_ascii=False,
                               separators=(",", ":"))
         else:
             text = json.dumps(payload, ensure_ascii=False, indent=1)
         tmp.write_text(text, encoding="utf-8")
+        backup_ready = False
         if backup and p.exists():
             try:
-                p.replace(p.with_name(p.name + ".bak"))
-            except Exception:
+                shutil.copyfile(p, backup_tmp)
+                backup_ready = True
+            except OSError:
                 pass
         os.replace(tmp, p)
-        ok = True
+        if backup_ready:
+            try:
+                os.replace(backup_tmp, backup_file)
+            except OSError:
+                pass
+        return True
     except Exception as e:
         log.warning("原子写入失败（%s）：%s", p.name, e)
+        return False
     finally:
-        #  失败时别留临时文件；成功时它已被 os.replace 移走
-        try:
-            if tmp is not None and tmp.exists():
-                tmp.unlink()
-        except Exception:
-            pass
-    return ok
+        for temporary in (tmp, backup_tmp):
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # ---------- 缓存 ----------
 
 def save_cache(payload: dict) -> None:
-    """原子写入缓存：先写临时文件再替换，避免中途被杀导致文件损坏。
-
-    同时保留一份 .bak 备份，防止意外丢失（曾有 cache.json 消失的情况）。
-    """
+    """原子写入缓存，并保留一次备份供启动时恢复。"""
     config.ensure_dirs()
-    target = config.CACHE_FILE
-    tmp = target.with_suffix(".tmp")
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
-
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        # 先备份现有文件
-        if target.exists():
-            try:
-                target.replace(target.with_suffix(".json.bak"))
-            except Exception:
-                pass
-        tmp.replace(target)
-    except Exception as e:
-        log.warning("写入缓存失败：%s", e)
-        #  兜底：绕过临时文件直写。走到这里说明原子路径已经失败过一次，
-        #  兜底再失败就**没有可用的缓存**了 —— 不能沉默（以前是 pass，
-        #  于是「缓存写不进去」这件事在日志里完全看不到）。
-        try:
-            target.write_text(text, encoding="utf-8")
-            log.warning("已用直写兜底保住了缓存（下次启动可能读到不完整内容）：%s",
-                        target.name)
-        except Exception as e2:
-            log.error("缓存彻底写不进去（原子写与直写都失败）：%s", e2)
-    finally:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except Exception:
-            pass
+    write_json_atomic(config.CACHE_FILE, payload)
 
 
 def load_cache() -> dict | None:
     """读取缓存；主文件损坏或缺失时回退到 .bak。"""
-    for f in (config.CACHE_FILE, config.CACHE_FILE.with_suffix(".json.bak")):
+    target = config.CACHE_FILE
+    for f in (target, target.parent / f"{target.name}.bak"):
         if not f.exists():
             continue
         try:
@@ -235,6 +213,15 @@ def _ensure_recall_column(conn) -> None:
             log.info("成绩库迁移：已加 recalled_at 列")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_grades_recalled "
                      "ON grades(recalled)")
+        #  变动历史表跟着一起建：即使还没发生改动，表也要存在，
+        #  否则「查这条什么时候变过」时连表都查不到。
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS grade_history ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " seen_at TEXT, course TEXT, name TEXT, due_date TEXT,"
+            " old_score TEXT, new_score TEXT, old_gpa REAL, new_gpa REAL)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_gh_task "
+                     "ON grade_history(course, name)")
     except Exception as e:
         log.warning("成绩库迁移 recalled 列失败：%s", e)
 
@@ -243,199 +230,79 @@ def _ensure_recall_column(conn) -> None:
 LAST_RECALLED: list = []
 
 
-def _mark_recalled(conn, seen_by_course: dict, now: str) -> list:
-    """把「本轮抓取里已经不存在」的成绩标记为召回。
+def _record_grade_history(conn, now, course, name, due, old_score, score, old_gpa, gpa):
+    try:
+        conn.execute(
+            "INSERT INTO grade_history"
+            "(seen_at, course, name, due_date, old_score, new_score, old_gpa, new_gpa)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (now, course, name, due, old_score, score, old_gpa, gpa))
+    except sqlite3.Error as e:
+        log.debug("写成绩变动历史失败：%s", e)
 
-    ★ 只在某门课**本轮确实抓到了任务**时才检查它 ——
-      否则一次网络抖动 / 页面 401 会让整门课的成绩被误判成召回，
-      那比不处理还糟糕（历史数据被抹掉）。
-    """
+
+def _mark_recalled(conn, complete_tasks: dict, now: str) -> list:
+    """用确认完整的任务列表识别缺失的任务或明确显示为未评分的成绩。"""
     hit: list = []
-    for course, names in seen_by_course.items():
-        if not names:
-            continue                      # 本轮没抓到这门课 → 不动
-        try:
-            rows = conn.execute(
-                "SELECT id, name FROM grades "
-                "WHERE course=? AND recalled=0 AND gpa IS NOT NULL",
-                (course,)).fetchall()
-        except Exception:
-            continue
-        for r in rows:
-            #  ★ _connect() 没设 row_factory，这里是元组：
-            #    SELECT id, name → r[0]=id, r[1]=name
-            row_id, row_name = r[0], r[1]
-            if row_name in names:
+    for course, tasks in complete_tasks.items():
+        by_url = {t.url: t for t in tasks if t.url}
+        by_name = {t.title.strip(): t for t in tasks if t.title}
+        prior = conn.execute(
+            "SELECT id, name, url, due_date, score, gpa FROM grades "
+            "WHERE course=? AND recalled=0 AND (gpa IS NOT NULL OR percent IS NOT NULL)",
+            (course,)).fetchall()
+        for row_id, name, url, due, old_score, old_gpa in prior:
+            task = by_url.get(url) or by_name.get(name.strip())
+            if task is not None and not getattr(task, "grade_unpublished", False):
                 continue
-            try:
-                conn.execute(
-                    "UPDATE grades SET recalled=1, recalled_at=?, "
-                    "gpa=NULL, percent=NULL, score='已收回（曾登记过成绩）' "
-                    "WHERE id=?", (now, row_id))
-                hit.append((course, row_name))
-                log.info("成绩已收回：%s / %s（不再计入 GPA）",
-                         course[:28], row_name[:30])
-            except Exception as e:
-                log.warning("标记成绩收回失败（%s）：%s", row_name, e)
+            if task is not None and url and task.url and task.url != url:
+                continue
+            score = task.score if task is not None else "已收回（曾登记过成绩）"
+            conn.execute(
+                "UPDATE grades SET recalled=1, recalled_at=?, gpa=NULL, percent=NULL, score=? "
+                "WHERE id=?", (now, score, row_id))
+            _record_grade_history(conn, now, course, name, due, old_score, score, old_gpa, None)
+            hit.append((course, name))
+            log.info("成绩已收回：%s / %s（不再计入 GPA）", course[:28], name[:30])
     return hit
 
 
-#  整门课连续没抓到的轮数：{course: n}
-MISS_FILE = None          # 延迟到首次使用时按 config.DATA_DIR 计算
-_miss_cache: dict | None = None
-MISS_LIMIT = 3            # 连续这么多轮没抓到才认定收回
-
-
-def _miss_path():
-    from . import config
-    return config.DATA_DIR / "course_misses.json"
-
-
-def _load_misses() -> dict:
-    global _miss_cache
-    if _miss_cache is not None:
-        return _miss_cache
-    try:
-        import json
-        p = _miss_path()
-        d = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
-        _miss_cache = d if isinstance(d, dict) else {}
-    except Exception:
-        _miss_cache = {}
-    return _miss_cache
-
-
-def _save_misses(d: dict) -> None:
-    global _miss_cache
-    _miss_cache = dict(d)
-    try:
-        import json
-        from . import config
-        config.ensure_dirs()
-        p = _miss_path()
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1),
-                       encoding="utf-8")
-        tmp.replace(p)
-    except Exception as e:
-        log.debug("存课程缺失计数失败：%s", e)
-
-
-def _track_missing_courses(conn, seen_by_course: dict, now: str) -> list:
-    """更新「整门课没抓到」的计数，够轮次就认定收回。"""
-    if len(seen_by_course) < 5:
-        #  本轮覆盖面太小（大面积失败），不做判定，避免集体误判
-        return []
-    try:
-        rows = conn.execute(
-            "SELECT DISTINCT course FROM grades "
-            "WHERE recalled=0 AND gpa IS NOT NULL").fetchall()
-        graded = {r[0] for r in rows}
-    except Exception:
-        return []
-
-    misses = _load_misses()
-    hit: list = []
-    changed = False
-
-    #  本轮抓到的课：计数清零
-    for c in list(misses):
-        if c in seen_by_course:
-            misses.pop(c, None)
-            changed = True
-
-    missing = graded - set(seen_by_course)
-
-    #  ★ 安全阀：缺失占比过高时**一律不判定** ★
-    #    真实场景里「半门课没抓到」几乎都是登录态出问题 / 站点限速，
-    #    不是课程被删。这种情况如果也累计轮次，几十分钟后就会把
-    #    整批成绩误标成收回（实测演练时就踩过：10 门课全被标掉）。
-    #    宁可漏判（保留旧数据），也不能误判。
-    if missing and len(missing) * 3 > len(graded):
-        log.warning("本轮有 %d/%d 门课没抓到，占比过高（疑似抓取不完整），"
-                    "本次不做收回判定", len(missing), len(graded))
-        return []
-
-    #  本轮没抓到的课：计数 +1
-    for c in missing:
-        n = int(misses.get(c) or 0) + 1
-        misses[c] = n
-        changed = True
-        if n < MISS_LIMIT:
-            log.warning("课程「%s」连续 %d 轮没抓到（达到 %d 轮才认定为收回）",
-                        c[:28], n, MISS_LIMIT)
-            continue
-        #  ★ 连续够轮次 → 认定收回 ★
-        try:
-            cur = conn.execute(
-                "UPDATE grades SET recalled=1, recalled_at=?, "
-                "gpa=NULL, percent=NULL, score='已收回（课程连续多轮抓不到）' "
-                "WHERE course=? AND recalled=0 AND gpa IS NOT NULL",
-                (now, c))
-            n_row = cur.rowcount or 0
-            if n_row:
-                hit.append((c, "*"))
-                log.warning("课程「%s」连续 %d 轮抓不到，已认定收回（%d 条成绩不再计入 GPA）",
-                            c[:28], n, n_row)
-        except Exception as e:
-            log.warning("标记课程收回失败（%s）：%s", c[:28], e)
-
-    if changed:
-        _save_misses(misses)
-    return hit
-
-
-def record_grades(courses: list) -> int:
-    """把本次抓到的**成绩**写入历史库；返回新增/更新的条数。
-
-     修复说明（2026-09-20）：
-      原来的实现遍历 `course.grades`，但我们的数据模型里**没有这个属性** ——
-      成绩是存在**每个 Task** 上的（`task.score` / `task.score_num`）。
-      所以这个函数从来没真正写入过，`grades` 表一直是空的
-      （实测 0 行，而 snapshots 表有 269 行）。
-
-      现在改成遍历 `course.tasks`，只记录**有成绩的**那些任务。
-    """
+def record_grades(courses: list, *, complete_courses=()) -> int:
+    """记录当前观测到的成绩，仅用确认完整的课程列表判断收回。"""
     from datetime import date
+    from .gpa import parse_score, percent_to_gpa
 
     now = datetime.now().isoformat(timespec="seconds")
     today = date.today().isoformat()
     rows = 0
+    complete_courses = set(complete_courses)
+    # 整门课消失或任务列表变空没有成绩收回的证据。
+    complete_tasks = {c.name: c.tasks for c in courses if c.name in complete_courses and c.tasks}
 
-    #  本轮每门课「看到了哪些任务名」——用来判定成绩被收回
-    seen_by_course: dict = {}
-
-    with _connect() as conn:
+    LAST_RECALLED.clear()
+    with closing(_connect()) as conn, conn:
         _ensure_recall_column(conn)
         for c in courses:
-            names = seen_by_course.setdefault(c.name, set())
-            for t in getattr(c, "tasks", []) or []:
-                if (t.title or "").strip():
-                    names.add(t.title.strip())
-                # 只记录真的出了成绩的（没成绩的没意义）
-                has_score = bool(t.score) and t.score != "N/A"
-                if not (has_score or t.graded or t.score_num is not None):
+            for t in c.tasks or []:
+                if getattr(t, "grade_unpublished", False):
                     continue
 
-                # 计算百分制与 GPA（用统一的换算表）
-                percent = t.percent
-                gpa_val = None
-                try:
-                    from .gpa import parse_score
-
-                    ps = parse_score(t.score or "", "")
-                    if percent is None:
-                        percent = ps.percent
-                    gpa_val = ps.gpa
-                except Exception:
-                    pass
+                max_score = str(t.score_max) if t.score_max is not None else ""
+                score = t.score or (str(t.score_num) if t.score_num is not None else "")
+                parsed = parse_score(score, max_score)
+                if not (t.graded or t.score_num is not None or t.percent is not None or parsed.gpa is not None):
+                    continue
+                percent = t.percent if t.percent is not None else parsed.percent
+                gpa_val = parsed.gpa
+                if gpa_val is None and percent is not None:
+                    gpa_val = percent_to_gpa(percent)
 
                 due = (t.due_date or "")[:10] or today
-                overdue = 0
-                if t.days_left is not None and t.days_left < 0 and not t.completed:
-                    overdue = 1
-
+                overdue = int(t.days_left is not None and t.days_left < 0 and not t.completed)
                 try:
+                    prev = conn.execute(
+                        "SELECT score, gpa FROM grades WHERE course=? AND name=? AND due_date=?",
+                        (c.name, t.title, due)).fetchone()
                     conn.execute("""
                         INSERT INTO grades
                             (seen_at, course, name, score, max_score, percent,
@@ -449,56 +316,23 @@ def record_grades(courses: list) -> int:
                             gpa=excluded.gpa,
                             submitted=excluded.submitted,
                             overdue=excluded.overdue,
-                            --  ★ 曾经有分、这次变成没分 → 算「收回」，
-                            --    保留痕迹但不再参与 GPA / 历史曲线计算
-                            recalled=CASE
-                                WHEN excluded.gpa IS NULL
-                                     AND grades.gpa IS NOT NULL
-                                THEN 1
-                                --  ★ 成绩回来了 → 收回标记必须复位 ★
-                                --    实测：课程恢复后 gpa 回来了，但 recalled
-                                --    还停在 1，界面上仍显示「已收回」。
-                                WHEN excluded.gpa IS NOT NULL THEN 0
-                                ELSE grades.recalled END,
-                            recalled_at=CASE
-                                WHEN excluded.gpa IS NULL
-                                     AND grades.gpa IS NOT NULL
-                                THEN excluded.seen_at
-                                WHEN excluded.gpa IS NOT NULL THEN ''
-                                ELSE grades.recalled_at END
+                            url=COALESCE(NULLIF(excluded.url, ''), grades.url),
+                            recalled=0,
+                            recalled_at=''
                         """,
-                        (now,
-                            c.name,
-                            t.title,
-                            t.score or "",
-                            str(t.score_max) if t.score_max is not None else "",
-                            percent,
-                            gpa_val,
-                            t.category or t.kind or "",
-                            due,
-                            int(bool(t.submitted)),
-                            overdue,
-                            t.url or "",
-                        ),
-                    )
+                        (now, c.name, t.title, score, max_score, percent, gpa_val,
+                         t.category or t.kind or "", due, int(bool(t.submitted)), overdue, t.url or ""))
                     rows += 1
-                except Exception as e:
-                    #  ★ 原来是 log.debug —— 默认 INFO 级别下完全看不到。
-                    #    成绩库是唯一副本，写失败必须能被发现。
+                except sqlite3.Error as e:
                     DB_HEALTH.update(ok=False, note=f"写入成绩失败：{e}",
                                      checked_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
                     log.warning("写入成绩历史失败（%s）：%s", t.title, e)
+                    continue
+                if prev is not None and ((prev[0] or "") != score or prev[1] != gpa_val):
+                    _record_grade_history(conn, now, c.name, t.title, due, prev[0], score, prev[1], gpa_val)
+                    log.info("成绩变动：%s / %s  %r → %r", c.name[:20], t.title[:20], prev[0], score)
 
-    #  ★ 最后统一扫一遍「本轮消失的成绩」★
-    with _connect() as conn:
-        _ensure_recall_column(conn)
-        hit = _mark_recalled(conn, seen_by_course, now)
-        #  整门课没抓到：连续 3 轮才认定收回（单轮可能只是网络抖动）
-        try:
-            hit += _track_missing_courses(conn, seen_by_course, now)
-        except Exception as e:
-            log.debug("课程缺失跟踪失败：%s", e)
-    LAST_RECALLED.clear()
+        hit = _mark_recalled(conn, complete_tasks, now)
     LAST_RECALLED.extend(hit)
 
     if rows:

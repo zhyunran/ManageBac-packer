@@ -310,7 +310,7 @@
 <div id="bar">
   <div class="logo">MB</div>
   <div class="brand">ManageBac <small id="upd">—</small></div>
-  <div class="ver">v0.6.0</div>
+  <div class="ver">v0.7.0</div>
   <div class="flex"></div>
   <button class="ibtn" id="btnSearch" title="搜索作业与成绩">
     <svg class="oi"><use href="#i-search"/></svg></button>
@@ -326,6 +326,7 @@
     <svg class="oi"><use href="#i-teams"/></svg>
     <i class="ecdot" id="ecdot"></i>
   </button>
+  <button class="ibtn" id="btnHelp" title="帮助与反馈">?</button>
   <button class="ibtn" id="btnSettings" title="外观设置">
     <svg class="oi"><use href="#i-settings"/></svg>
   </button>
@@ -428,17 +429,16 @@
     <div class="su-page on" id="suP1">
       <div class="su-src">
         <span class="su-srcname">ManageBac</span>
-        <span class="su-srcurl">beijing101.managebac.cn</span>
       </div>
 
       <div class="su-field">
-        <label>账号</label>
+        <label for="suUser">账号</label>
         <input class="su-in" id="suUser" type="text" spellcheck="false"
                autocomplete="username" placeholder="学校邮箱">
       </div>
 
       <div class="su-field">
-        <label>密码</label>
+        <label for="suPw">密码</label>
         <div class="su-pw">
           <input class="su-in" id="suPw" type="password"
                  autocomplete="current-password" placeholder="密码">
@@ -451,11 +451,11 @@
              折起来的话验证失败报「无法连接」时，用户找不到地方改） -->
       <div class="su-fold open" id="suUrlFold">
         <div class="su-fhead" id="suUrlHead">
-          <span>学校网址</span><span class="opt">确认是你学校的域名</span>
+          <span>学校网址</span><span class="opt">可粘贴学校提供的 ManageBac 网址</span>
           <span class="arw">▶</span>
         </div>
         <div class="su-fbody"><div class="su-finner"><div class="su-fpad">
-          <input class="su-in" id="suUrl" type="text" spellcheck="false"
+          <input class="su-in" id="suUrl" type="text" spellcheck="false" aria-label="学校网址"
                  placeholder="your-school.managebac.cn">
         </div></div></div>
       </div>
@@ -517,6 +517,10 @@
         填了之后，每天出的 EC 名单会**自动扫一遍**，
         上面有你的名字就在组件里提醒。<br>
         英文名 / 中文名都填上更保险；多个用逗号隔开。
+      </div>
+
+      <div class="su-hint">
+        下载的文件会自动保存到桌面的<strong>「学校资料」</strong>，按「资料」「作业」「Teams 附件」存放。
       </div>
 
       <button class="su-btn" id="suGo3"></button>
@@ -742,10 +746,7 @@
         </div>
       </div>
 
-      <!-- ══════════ 浏览器（只在桌面版显示）══════════
-           跳转链接、Teams、EC 名单、附件下载都靠它。
-           以前写死 Edge、只能手改 data/browser.json，
-           现在这里就能选，而且能直接复用你日常浏览器的登录态。 -->
+      <!-- ══════════ 浏览器（只在桌面版显示）══════════ -->
       <div class="setrow" id="setBrowserRow">
         <div class="sethead">
           <label>浏览器</label>
@@ -753,15 +754,7 @@
         </div>
         <div class="themes" id="setBrowserPick"></div>
         <div class="setdesc" id="setBrowserDesc">跳转、Teams、附件下载都靠它</div>
-        <div class="settoggle" style="margin-top:10px">
-          <div>
-            <label>复用日常浏览器的登录</label>
-            <div class="setdesc" id="setReuseDesc">
-              开启后直接用你平时那个浏览器里的登录态，不用再登一次
-            </div>
-          </div>
-          <button class="sw" id="setReuse" title="开关"></button>
-        </div>
+        <div class="setdesc">组件浏览器使用独立的登录配置。首次使用请在组件打开的窗口登录。</div>
       </div>
 
       <!-- ══════════ 诊断报告（只在桌面版显示）══════════
@@ -951,6 +944,52 @@
 </div>
 
 <!-- ══════════ 打开结果弹窗（失败 / 降级说明）══════════ -->
+<!-- ══════════ 帮助与反馈（0.6.0）══════════
+     为什么单独做一个：出问题时用户不知道去哪说，
+     邮箱和 issue 地址都藏在这里，一次性给全。 -->
+<div id="helpdlg" role="dialog" aria-modal="true">
+  <div class="odbox hbox">
+    <div class="odhead">
+      <span class="odico info"><svg class="oi"><use href="#i-alert"/></svg></span>
+      <span class="odtitle">帮助与反馈</span>
+    </div>
+    <div class="hpbody">
+      <p class="hptip">有问题或想法，欢迎反馈！说清楚「做了什么 / 看到什么」就能定位。</p>
+      <div class="hprow">
+        <span class="hpk">GitHub Issues</span>
+        <a class="hplink" id="hpIssue" href="#" target="_blank"
+           rel="noreferrer">github.com/zhyunran/ManageBac-packer/issues</a>
+      </div>
+      <div class="hprow">
+        <span class="hpk">更新日志</span>
+        <a class="hplink" id="hpRel" href="#" target="_blank"
+           rel="noreferrer">GitHub Releases</a>
+      </div>
+      <div class="hprow">
+        <span class="hpk">诊断报告</span>
+        <button class="odbtn" id="hpCrash">生成一份并打开文件夹</button>
+      </div>
+      <p class="hpnote">诊断报告里有系统环境、出错位置与最近的日志，
+        账号、Cookie、令牌、邮箱等已打码，可以直接贴进 issue。</p>
+    </div>
+    <div class="odacts">
+      <button class="odbtn primary" id="hpOk">知道了</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════ 上次异常结束的提示条（0.6.0）══════════
+     以前用原生 MessageBox：字号小、不能复制、关掉就没了。
+     改成页面内的横条，信息更全，还能直接打开报告。 -->
+<div id="crashbar" hidden>
+  <span class="cbico"><svg class="oi"><use href="#i-alert"/></svg></span>
+  <span class="cbtxt">上次没有正常关闭，已保存诊断报告（敏感信息已打码）。</span>
+  <button class="cbact" id="cbOpen">打开报告</button>
+  <button class="cbact" id="cbNew">重新生成</button>
+  <button class="cbx" id="cbClose" title="关闭提示">
+    <svg class="oi"><use href="#i-x"/></svg></button>
+</div>
+
 <div id="opendlg" role="dialog" aria-modal="true">
   <div class="odbox">
     <div class="odhead">

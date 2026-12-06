@@ -55,7 +55,7 @@ if __package__ in (None, ""):
     if _root not in sys.path:
         sys.path.insert(0, _root)
 
-from app import config, sp_download, teams, teams_crawl  # noqa: E402
+from app import config, download, sp_download, teams, teams_crawl  # noqa: E402
 
 log = logging.getLogger("ec_fetch")
 
@@ -231,7 +231,7 @@ def download_and_extract(*, verbose: bool = False,
         return {"ok": False, "note": "拿不到浏览器页面",
                 "downloaded": 0, "extracted": 0, "pdfs": []}
 
-    out_dir = Path(teams.EC_DIR)
+    out_dir = download.ec_download_root()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     done: list[dict] = []
@@ -250,6 +250,8 @@ def download_and_extract(*, verbose: bool = False,
         #    只看 ① 的话，每次重跑都会把几 MB 重新下一遍。
         cached = _cached_text(tg["url"])
         local_pdf = out_dir / name
+        if not local_pdf.is_file():
+            local_pdf = teams.EC_DIR / name
         if not cached and local_pdf.exists() and local_pdf.stat().st_size > 5000:
             try:
                 ex0 = teams.extract_pdf_text(local_pdf)
@@ -314,7 +316,8 @@ def download_and_extract(*, verbose: bool = False,
             #    而 ec_watch 会把「读不出来」当成「这份名单没有名字」，
             #    表现成「明明在名单上却查不到」。
             try:
-                _p = out_dir / (path.stem + ".txt")
+                teams.EC_DIR.mkdir(parents=True, exist_ok=True)
+                _p = teams.EC_DIR / (path.stem + ".txt")
                 _tmp = _p.with_name(_p.name + f".tmp.{os.getpid()}")
                 _tmp.write_text(txt, encoding="utf-8")
                 os.replace(_tmp, _p)
@@ -357,7 +360,8 @@ def download_and_extract(*, verbose: bool = False,
                                 if (a.get("url"), a.get("name")) not in have:
                                     bykey[k]["attachments"].append(a)
                 ch["posts"] = old
-        teams_crawl.save(data)
+        if not teams_crawl.save(data):
+            raise OSError("未能保存 EC 附件索引")
         say("已写入缓存")
     except Exception as e:
         log.warning("写回缓存失败：%s", e)
@@ -419,12 +423,7 @@ def latest_roster_text() -> dict:
     ★ 从已下载的 PDF 里现场抽 —— 不依赖中间产物。
       按文件名里的日期挑最新的；挑不出日期就看下载时间。
     """
-    d = Path(teams.EC_DIR)
-    if not d.exists():
-        return {"ok": False, "note": "还没下载过 EC 名单",
-                "text": "", "name": "", "at": ""}
-
-    pdfs = sorted(d.glob("*.pdf"))
+    pdfs = [*download.ec_download_root().glob("*.pdf"), *teams.EC_DIR.glob("*.pdf")]
     if not pdfs:
         return {"ok": False, "note": "EC 目录里没有 PDF",
                 "text": "", "name": "", "at": ""}

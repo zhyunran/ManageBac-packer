@@ -17,7 +17,7 @@
 ; ════════════════════════════════════════════════════════════════════
 
 #define MyAppName "ManageBac-packer"
-#define MyAppVersion "0.6.0"
+#define MyAppVersion "0.7.0"
 #define MyAppPublisher "zhyunran"
 #define MyAppURL "https://github.com/zhyunran/ManageBac-packer"
 #define MyAppExeName "ManageBac-packer.exe"

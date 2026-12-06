@@ -38,6 +38,7 @@ class Task:
     score_num: float | None = None    # 得分，如 100
     score_max: float | None = None    # 满分，如 100
     graded: bool = False
+    grade_unpublished: bool = False   # 完整任务页的成绩栏明确写着未评分
 
     # ---- 内容 ----
     #  是否有附件（供界面决定「只给有附件的显示下载键」）
@@ -95,6 +96,7 @@ class Course:
     pending_count: int = 0
 
     teacher: str = ""
+    task_list_complete: bool = False  # 本轮成功解析 /core_tasks 的正式任务列表
 
     def to_dict(self) -> dict:
         d = {k: v for k, v in asdict(self).items() if k != "tasks"}
@@ -140,6 +142,8 @@ class Schedule:
     error: str = ""
     lessons: list[Lesson] = field(default_factory=list)
     periods: list[dict] = field(default_factory=list)
+    stale: bool = False
+    error_kind: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -147,6 +151,8 @@ class Schedule:
             "updated": self.updated,
             "ready": self.ready,
             "error": self.error,
+            "stale": self.stale,
+            "error_kind": self.error_kind,
             "lessons": [l.to_dict() for l in self.lessons],
             "periods": list(self.periods),
         }

@@ -32,6 +32,7 @@ log = logging.getLogger("taskdetail")
 DETAIL_DIR = config.DATA_DIR / "task_detail"
 # 缓存有效期（秒）—— 一天内不重复抓同一任务
 CACHE_TTL = 24 * 3600
+DETAIL_CACHE_VERSION = 3
 
 _lock = threading.RLock()
 
@@ -83,6 +84,46 @@ def _looks_like_login(html: str) -> bool:
 
     # 反向确认：正常页面应该有 ManageBac 的特征元素
     return "fusion" not in low and "managebac" not in low
+
+
+def _instruction_body(soup):
+    editor = ".redactor-styles, .fr-view"
+    editor_classes = {"redactor-styles", "fr-view"}
+    headings = {"description", "instructions", "details", "task details"}
+    feedback = "assessment-comments"
+
+    def outside_feedback(body):
+        return (feedback not in (body.get("class") or []) and not body.find_parent(class_=feedback)
+                and not body.select_one(".assessment-comments"))
+
+    # The task description and assessment comments can use the same rich-text editor.
+    for section in soup.select(".core-task-details"):
+        for body in section.select(editor):
+            if outside_feedback(body):
+                return body
+
+    # Older pages may label the instructions without a .core-task-details wrapper.
+    # Only use an immediately adjacent body, never search subsequent page sections.
+    for heading in soup.select("h2, h3, h4, .h4"):
+        label = _clean(heading.get_text(" ")).casefold()
+        if label not in headings:
+            continue
+        if heading.find_parent(class_=feedback):
+            continue
+        sibling = heading.find_next_sibling()
+        if sibling is None or not outside_feedback(sibling):
+            continue
+        classes = set(sibling.get("class") or [])
+        if editor_classes & classes:
+            return sibling
+        if "show-more" not in classes:
+            continue
+        body = sibling.select_one(editor)
+        if body is not None:
+            return body
+        if label in {"description", "instructions"}:
+            return sibling
+    return None
 
 
 def parse_detail(html: str, url: str = "") -> dict:
@@ -163,30 +204,10 @@ def parse_detail(html: str, url: str = "") -> dict:
             out["due_text"] = _clean(due.get_text(" "))
 
     # ---- 描述 + 附件 ----
-    desc_box = None
-    for h in soup.find_all(["div", "h2", "h3", "h4", "header"]):
-        txt = _clean(h.get_text(" "))
-        if txt in ("Description", "Details", "Task Details", "Instructions"):
-            # 描述内容在紧邻的兄弟容器里
-            for sib in h.find_next_siblings():
-                cls = " ".join(sib.get("class") or [])
-                if "redactor" in cls or "fr-view" in cls or "show-more" in cls:
-                    desc_box = sib
-                    break
-                if sib.name == "div":
-                    inner = sib.select_one(".redactor-styles, .fr-view")
-                    if inner:
-                        desc_box = inner
-                        break
-            if desc_box:
-                break
-
-    if desc_box is None:
-        desc_box = soup.select_one(".redactor-styles.fr-view") \
-            or soup.select_one(".redactor-styles")
+    desc_box = _instruction_body(soup)
 
     if desc_box is not None:
-        # 先收集附件（在删除链接之前）
+        # 附件单独列出。提取后从说明正文移除附件链接，保留普通链接文字。
         seen: set[str] = set()
         for a in desc_box.find_all("a", href=True):
             href = a["href"] or ""
@@ -196,6 +217,7 @@ def parse_detail(html: str, url: str = "") -> dict:
                          or "/attachments/" in href)
             if not is_attach:
                 continue
+            a.extract()
             full = href if href.startswith("http") else config.BASE_URL + href
             if full in seen:
                 continue
@@ -222,17 +244,7 @@ def parse_detail(html: str, url: str = "") -> dict:
                 if m:
                     size = m.group(1)
 
-            out["attachments"].append({"name": name, "url": full, "size": size}
-            )
-
-        # 描述正文：把附件链接换成「 文件名」，避免 URL 污染文本
-        for a in desc_box.find_all("a", href=True):
-            cls = " ".join(a.get("class") or [])
-            if "fr-file" in cls or "fr-attachment" in cls:
-                nm = _clean(a.get("data-name") or "") or "附件"
-                a.replace_with(soup.new_string(f"  {nm} "))
-            else:
-                a.replace_with(soup.new_string(" " + _clean(a.get_text(" ")) + " "))
+            out["attachments"].append({"name": name, "url": full, "size": size})
 
         body = _clean(desc_box.get_text(" "))
         # 去掉 "Show More / Show Less" 之类的按钮文字
@@ -309,11 +321,8 @@ def _read_cache(tid: str) -> dict | None:
         if time.time() - f.stat().st_mtime > CACHE_TTL:
             return None
         data = json.loads(f.read_text(encoding="utf-8"))
-        #  ★ 缓存版本检查 ★
-        #    新增字段（教师评语）之前写下的缓存里没有 "comment" 键，
-        #    直接复用就永远看不到评语 —— 而且用户完全无法理解为什么。
-        #    缺字段就当作过期，强制重抓一次（只发生一次）。
-        if isinstance(data, dict) and "comment" not in data:
+        # 旧缓存可能混入评语或文件名，首次使用时按新规则重新读取。
+        if not isinstance(data, dict) or data.get("version") != DETAIL_CACHE_VERSION:
             return None
         return data
     except Exception:
@@ -326,7 +335,7 @@ def _write_cache(tid: str, data: dict) -> None:
     try:
         DETAIL_DIR.mkdir(parents=True, exist_ok=True)
         tmp = _cache_file(tid).with_suffix(f".json.tmp.{threading.get_ident()}")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+        tmp.write_text(json.dumps({**data, "version": DETAIL_CACHE_VERSION}, ensure_ascii=False, indent=1),
                        encoding="utf-8")
         for i in range(5):
             try:

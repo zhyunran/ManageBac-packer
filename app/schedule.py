@@ -16,9 +16,12 @@
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import re
+import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -43,6 +46,40 @@ EVENING_END = "22:00"
 EVENING_NAME = "晚自习"
 
 
+def _network_error(error: Exception) -> str:
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    code = getattr(reason, "winerror", None) or getattr(reason, "errno", None)
+    if isinstance(reason, ConnectionRefusedError) or code in (errno.ECONNREFUSED, 10061):
+        detail = "连接被拒绝"
+    elif isinstance(reason, TimeoutError) or code in (errno.ETIMEDOUT, 10060):
+        detail = "连接超时"
+    elif isinstance(reason, socket.gaierror):
+        detail = "无法解析服务器地址"
+    elif isinstance(reason, ssl.SSLError):
+        detail = "安全连接失败"
+    elif isinstance(reason, ConnectionResetError) or code in (errno.ECONNRESET, 10054):
+        detail = "连接中断"
+    else:
+        detail = "未收到响应"
+    log.warning("课表请求未完成（%s，错误码 %s）", type(reason).__name__,
+                code if isinstance(code, int) else "未知")
+    return f"无法连接课表服务（{detail}），请稍后重试"
+
+
+def _request_text(req: urllib.request.Request, timeout: int) -> tuple[int, str]:
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.status, response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as error:
+        with error:
+            try:
+                return error.code, error.read().decode("utf-8", "replace")
+            except Exception:
+                return error.code, ""
+    except Exception as error:
+        return 0, _network_error(error)
+
+
 # ==================================================================
 # 会话读取（只读 localStorage，不接触密码）
 # ==================================================================
@@ -65,6 +102,213 @@ def save_token(sess: dict) -> None:
         log.info("已保存课表会话 token")
     except Exception as e:
         log.warning("保存课表 token 失败：%s", e)
+
+
+_JWT_RE = re.compile(rb"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
+
+
+def read_token_from_profile() -> dict:
+    """从浏览器 profile 的 Local Storage 里直接读 token（不启动浏览器）。
+
+    ★ 为什么需要这条路径 ★
+      自动填表依赖 CDP 驱动页面；浏览器大版本升级后，
+      attach/eval 可能被服务端重置（ConnectionReset 10054）。
+      但 SPA 登录成功后一定把 JWT 写进 LevelDB，读文件就够，
+      这条路径与本机 CDP 是否健康无关。
+
+    Returns:
+        {"access_token": str, "reflection_id": str, "user_name": str}
+        读不到就返回 {}。
+    """
+    base = __import__('pathlib').Path(PROFILE)
+    dirs = []
+    for sub in ("Default", "Profile 1", ""):
+        d = base / sub / "Local Storage" / "leveldb"
+        if d.is_dir():
+            dirs.append(d)
+    if not dirs:
+        return {}
+
+    best = {"access_token": "", "reflection_id": "", "user_name": ""}
+    for d in dirs:
+        for f in sorted(d.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
+            if f.suffix not in (".log", ".ldb"):
+                continue
+            try:
+                raw = f.read_bytes()
+            except Exception:
+                continue
+            m = _JWT_RE.search(raw)
+            if not m:
+                continue
+            tok = m.group(0).decode("ascii", "ignore")
+            if jwt_expired(tok):
+                continue
+            rid = ""
+            mm = re.search(rb'"reflectionId"\s*:\s*"?([0-9]{3,})', raw)
+            if mm:
+                rid = mm.group(1).decode()
+            name = ""
+            mn = re.search(rb'"realName"\s*:\s*"([^"]{1,40})"', raw) or \
+                re.search(rb'"name"\s*:\s*"([^"]{1,40})"', raw)
+            if mn:
+                try:
+                    name = mn.group(1).decode("utf-8", "ignore")
+                except Exception:
+                    name = ""
+            if not best["access_token"]:
+                best = {"access_token": tok, "reflection_id": rid,
+                        "user_name": name}
+    return best if best.get("access_token") else {}
+
+
+def jwt_expired(tok: str) -> bool:
+    """JWT 的 exp 是否已过（解析不了就当过期）。"""
+    import base64
+    try:
+        payload = tok.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        d = json.loads(base64.urlsafe_b64decode(payload))
+        exp = float(d.get("exp") or 0)
+        return (not exp) or (time.time() > exp - 60)
+    except Exception:
+        return True
+
+
+# ══════════════════════════════════════════════════════════════
+#  纯 HTTP 登录 / 续期（0.7.0）
+#  以前靠浏览器自动填表，Edge 升级后 CDP 会被重置（10054），课表就废了。
+#  这两个 client 值来自希悦自己的前端包，是公开的 SPA 客户端凭据。
+# ══════════════════════════════════════════════════════════════
+CHALK_CLIENT_ID = "bEGAfhMhb2OZ2yARn8TBxg"
+CHALK_CLIENT_SECRET = "8TCt6gW9gwvFnc"
+
+
+def _oauth_post(body: dict, timeout: int = 30) -> tuple[int, str]:
+    """POST /chalk/oauth/tokens，返回 (状态码, 响应文本)。"""
+    #  注意：OAuth 端点固定在 api.seiue.com/chalk 下，
+    #  不能拿 API 常量直接拼（它是 https://api.seiue.com，少了 /chalk）。
+    url = "https://api.seiue.com/chalk/oauth/tokens"
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json",
+                 "User-Agent": "Mozilla/5.0"})
+    return _request_text(req, timeout)
+
+
+def _parse_tokens(text: str) -> dict:
+    try:
+        d = json.loads(text)
+    except Exception:
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    d = d.get("data") or d
+    if not isinstance(d, dict):
+        return {}
+    return {
+        "access_token": d.get("access_token") or d.get("accessToken") or "",
+        "refresh_token": d.get("refresh_token") or d.get("refreshToken") or "",
+        "expires_in": d.get("expires_in") or d.get("expiresIn") or 0,
+    }
+
+
+def _token_exchange(body: dict, auth_error: str) -> tuple[dict, str, str]:
+    status, text = _oauth_post(body)
+    if status == 0:
+        return {}, text or "无法连接课表服务，请稍后重试", "network"
+    if status in (400, 401, 403):
+        return {}, auth_error, "auth"
+    if status not in (200, 201):
+        return {}, f"课表登录服务暂时不可用（HTTP {status}）", "service"
+    token = _parse_tokens(text)
+    if not token.get("access_token"):
+        return {}, "课表登录服务返回的数据无效，请稍后重试", "service"
+    return token, "", ""
+
+
+def _http_login(login: str, pwd: str) -> tuple[dict, str, str]:
+    return _token_exchange({
+        "grant_type": "password",
+        "username": login,
+        "password": pwd,
+        "client_id": CHALK_CLIENT_ID,
+        "client_secret": CHALK_CLIENT_SECRET,
+    }, "课表账号或密码不对")
+
+
+def http_login(login: str, pwd: str) -> tuple[dict, str]:
+    """密码登录。返回 ({token...}, 错误说明)。"""
+    token, message, _ = _http_login(login, pwd)
+    return token, message
+
+
+def http_refresh(refresh_token: str) -> tuple[dict, str]:
+    """用 refresh_token 换新 token（不用密码）。"""
+    if not refresh_token:
+        return {}, "没有 refresh_token"
+    token, message, _ = _http_refresh(refresh_token)
+    return token, message
+
+
+def _http_refresh(refresh_token: str) -> tuple[dict, str, str]:
+    return _token_exchange({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": CHALK_CLIENT_ID,
+        "client_secret": CHALK_CLIENT_SECRET,
+    }, "课表登录已过期")
+
+
+def ensure_token(force_login: bool = False) -> tuple[bool, str]:
+    """优先续期课表会话，保留原有返回值。"""
+    ok, message, _ = ensure_token_status(force_login)
+    return ok, message
+
+
+def ensure_token_status(force_login: bool = False) -> tuple[bool, str, str]:
+    """通过 HTTP 恢复课表会话，保留失败原因的分类。"""
+    cur = load_token()
+    rid = (cur.get("reflection_id") or "").strip()
+
+    if not force_login and rid and cur.get("refresh_token"):
+        tok, err, kind = _http_refresh(cur["refresh_token"])
+        if tok:
+            cur.update({
+                "access_token": tok["access_token"],
+                "refresh_token": tok.get("refresh_token") or cur["refresh_token"],
+            })
+            save_token(cur)
+            return True, "课表登录已续期", ""
+        if kind != "auth":
+            return False, err, kind
+
+    cred = {}
+    try:
+        cred = (json.loads((config.ROOT / "credentials.json")
+                           .read_text(encoding="utf-8")).get("_schedule") or {})
+    except Exception:
+        cred = {}
+    login = (cred.get("login") or "").strip()
+    pwd = (cred.get("password") or "").strip()
+    if not login or not pwd:
+        return False, "还没有填写课表账号", "config"
+    if not rid:
+        return False, "请先在浏览器完成一次课表登录", "auth"
+
+    tok, err, kind = _http_login(login, pwd)
+    if not tok:
+        return False, err or "课表登录未完成", kind
+    sess = {
+        "access_token": tok["access_token"],
+        "refresh_token": tok.get("refresh_token") or "",
+        "reflection_id": rid,
+        "user_name": cur.get("user_name") or "",
+        "semester_id": cur.get("semester_id") or "",
+    }
+    save_token(sess)
+    return True, "已用账号密码重新登录", ""
 
 
 def load_token() -> dict:
@@ -108,8 +352,9 @@ def read_session() -> dict:
     if not port:
         return {"error": "找不到调试端口"}
 
-    conn = cdp.CDP(port)
+    conn = None
     try:
+        conn = cdp.CDP(port)
         pages = [t for t in conn.targets()
                  if t.get("type") == "page"
                  and "seiue" in (t.get("url") or "").lower()]
@@ -162,7 +407,8 @@ def read_session() -> dict:
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"}
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 # ==================================================================
@@ -182,13 +428,7 @@ def api_get(path: str, token: str, params: dict | None = None,
         "Referer": WEB + "/",
         "Accept-Language": "zh-CN,zh;q=0.9",
     })
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")
-    except Exception as e:
-        return 0, f"{type(e).__name__}: {e}"
+    return _request_text(req, timeout)
 
 
 # ==================================================================
@@ -315,41 +555,55 @@ def parse_events(data) -> list[Lesson]:
 # 主入口
 # ==================================================================
 
-def fetch_schedule(days_back: int = 1, days_ahead: int = 14) -> Schedule:
+def fetch_schedule(days_back: int = 1, days_ahead: int = 14, *, renew: bool = True) -> Schedule:
     """抓取课表（含晚自习）。
 
     默认抓「昨天 ~ 未来两周」：
       - 覆盖本周与下一周（用户提醒课表有「下一周」选项）
       - 向前多留一天，便于显示已结束的课
+
+    由管线负责恢复时传入 renew=False，保证一次刷新只走一条登录流程。
     """
     sess = read_session()
-    if sess.get("error"):
-        return Schedule(ready=False, error=sess["error"])
-
-    token = sess["access_token"]
-    rid = sess["reflection_id"]
-    if not token or not rid:
-        return Schedule(ready=False, error="缺少 token 或用户标识")
+    token = sess.get("access_token")
+    rid = sess.get("reflection_id")
+    if sess.get("error") or not token or not rid:
+        return Schedule(error="请先登录课表", error_kind="auth")
 
     today = date.today()
     start = (today - timedelta(days=days_back)).isoformat()
     end = (today + timedelta(days=days_ahead)).isoformat()
 
-    status, text = api_get(f"/chalk/calendar/personals/{rid}/events", token,
-        {
-            "start_time": f"{start} 00:00:00",
-            "end_time": f"{end} 23:59:59",
-            "expand": "address,initiators",
-        },
-        timeout=40,
-    )
+    params = {"start_time": f"{start} 00:00:00", "end_time": f"{end} 23:59:59",
+              "expand": "address,initiators"}
+    status, text = api_get(f"/chalk/calendar/personals/{rid}/events", token, params, timeout=40)
+    if status == 401 and renew:
+        try:
+            ok, why, kind = ensure_token_status()
+            if ok:
+                updated = load_token()
+                token = updated.get("access_token") or token
+                rid = updated.get("reflection_id") or rid
+                status, text = api_get(f"/chalk/calendar/personals/{rid}/events", token, params, timeout=40)
+                log.info("课表登录已续期，重试读取结果：%s", f"HTTP {status}" if status else "无响应")
+            else:
+                return Schedule(error=why, error_kind=kind)
+        except Exception as e:
+            log.warning("课表续期未完成（%s）", type(e).__name__)
+
+    if status == 0:
+        return Schedule(error=text or "无法连接课表服务，请稍后重试", error_kind="network")
+    if status in (401, 403):
+        return Schedule(error="课表登录已失效，请重新登录", error_kind="auth")
+    if status == 429:
+        return Schedule(error="课表服务收到的请求过多，请稍后重试", error_kind="service")
     if status != 200:
-        return Schedule(ready=False, error=f"接口 HTTP {status}")
+        return Schedule(error=f"课表服务暂时无法读取（HTTP {status}）", error_kind="service")
 
     try:
         data = json.loads(text)
     except Exception:
-        return Schedule(ready=False, error="接口返回非 JSON")
+        return Schedule(error="课表服务返回的数据无效，请稍后重试", error_kind="service")
 
     lessons = parse_events(data)
 
@@ -366,7 +620,7 @@ def fetch_schedule(days_back: int = 1, days_ahead: int = 14) -> Schedule:
     uniq = add_evening_study(uniq)
 
     if not uniq:
-        return Schedule(ready=False, error="接口返回成功，但没有课程数据")
+        return Schedule(error="课表服务未返回课程数据", error_kind="service")
 
     return Schedule(source="yly.seiue.com",
         updated=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

@@ -1,49 +1,14 @@
-"""「今日新获得」—— 记录今天新出的成绩和作业。
+"""按本机的观察日期记录首次读到的成绩、作业和分数变化。
 
-【用户要求】
-    「新增今日新获得成绩作业项目，紧随代办作业之后」
-    → 成绩页在「全部待办」下面加一个区块，列出**今天新出现**的
-      成绩（新出分）和作业（新布置）。
-
-【为什么不直接用晚报的 diff】
-    晚报的 diff 是「跟**上一次快照**比」（`digest.save_snapshot`），
-    而快照每次抓取都被覆盖。所以它只能回答
-    「这次抓取比上次多了什么」，不能回答「**今天**新增了什么」。
-
-    举例：早 8 点抓了一次（快照 A），中午出了一条新作业，
-    下午 2 点再抓（快照 B）——
-    此时 diff(A,B) 有东西，但 diff 只保留到 2 点这一次；
-    晚上 8 点又抓一次（快照 C），diff(B,C) 就**没有**中午那条了。
-    用户晚上打开组件，看到的「今日新增」是空的 —— 显然不对。
-
-    → 所以要有一份**按日期累积**的台账：
-
-        data/today_new.json
-        {
-          "date": "2026-09-23",         # 台账是哪一天的
-          "grades": {"<key>": {...}},   # 今天新出分的（按 key 去重）
-          "tasks":  {"<key>": {...}}    # 今天新布置的
-        }
-
-    每天第一次抓取时（date 不是今天）把台账清空重来。
-    当天内每次抓取只**往里加**，不覆盖 —— 这样中午那条
-    一直留到当天结束。
-
-【跟谁比「新」】
-    跟**当天第一次抓取时**的全量快照比。
-    那份快照也存进同一个文件（`"base"`），当天不再更新。
-    这样「今天新增」= 当前数据 - 今天开局的数据，语义最直观。
-
-【去重 key】
-    和 digest 保持一致：优先 core_tasks 的 id，
-    退回「课程|标题」。两条路独立去重（成绩和作业各一份）。
+台账的 `date` 表示本机归档日期。`base` 跨天保存最近一次看到的状态，
+`grades` 和 `tasks` 在当天累积，保留一天内多轮刷新发现的内容。
+作业截止日与成绩发布时间都不能由这个台账推断。
 """
 from __future__ import annotations
 
 import json
 import logging
 import threading
-import time
 from datetime import date
 from pathlib import Path
 
@@ -251,6 +216,24 @@ def _save(d: dict) -> None:
 #  主流程：每次抓取完成后调一次
 # ══════════════════════════════════════════════════════════
 
+def _snapshot_looks_complete(cur: dict) -> bool:
+    """这一轮数据够不够格拿来建/更新基线？
+
+    ★ 判据：有分数的任务占比 ★
+      正常一轮抓取里，历史作业大多已经有分数；
+      如果几乎全是「未评分」，那更可能是登录态失效 / 页面没加载完，
+      这种快照拿去当基线，就会把后来拿到的真分数全判成「新出分」。
+    """
+    total = len(cur)
+    if total <= 0:
+        return False
+    graded = sum(1 for t in cur.values() if _is_graded(t))
+    #  任务很少时给个下限，避免「全班都没出分」的极端情况被误杀
+    if total < 5:
+        return graded >= 1
+    return graded >= max(1, int(total * 0.05))
+
+
 def update(data: dict) -> dict:
     """拿本轮抓取的数据更新台账，返回更新后的内容。
 
@@ -261,11 +244,20 @@ def update(data: dict) -> dict:
     with _lock:
         tasks = [t for t in (data.get("tasks") or []) if isinstance(t, dict)]
         cur = {_key(t): t for t in tasks}
+        complete_courses = set(data.get("complete_courses") or ())
 
         d = _load()
 
         #  今天第一次抓取 → 把当前全量记成基线，台账清空
         if not d["base"]:
+            if not _snapshot_looks_complete(cur):
+                #  ★ 不建基线 ★
+                #    这一轮很可能是登录态失效/页面没加载完（分数全空）。
+                #    拿它当基线，下一轮拿到真分数时会把**所有历史作业**
+                #    判成「今日新出分」——实测就是这样把 14 条老作业刷成新的。
+                log.warning("今日新增：本轮数据不完整（%d 条任务，有分数的很少），"
+                            "暂不建立基线", len(cur))
+                return d
             d["base"] = {k: _slim(t) for k, t in cur.items()}
             d["grades"], d["tasks"] = {}, {}
             _save(d)
@@ -273,14 +265,31 @@ def update(data: dict) -> dict:
             return d
 
         base = d["base"]
+
+        #  ★ 本轮疑似不完整：基线里有大量已评分，本轮却几乎没有 ★
+        base_graded = sum(1 for v in base.values() if _is_graded(v))
+        cur_graded = sum(1 for v in cur.values() if _is_graded(v))
+        if base_graded >= 5 and cur_graded <= max(0, int(base_graded * 0.2)):
+            log.warning("今日新增：本轮只拿到 %d 条有分数的任务"
+                        "（基线里有 %d 条），判断为抓取不完整，本轮不更新台账",
+                        cur_graded, base_graded)
+            return d
+
         n_g = n_t = 0
         n_g_upd = 0
 
         for k, t in cur.items():
             old = base.get(k)
+            graded = _is_graded(t)
+            unpublished = t.get("grade_unpublished") and t.get("course") in complete_courses
+            if old and _is_graded(old) and not graded and not unpublished:
+                # 一时没读到分数，保留观察基线和当天已发现的成绩。
+                continue
+            # 只推进本轮确实观察到的状态，沿用未读到任务的基线。
+            base[k] = _slim(t)
 
             #  ① 今天新出分的 —— 只有现在有成绩、基线里没有
-            if _is_graded(t):
+            if graded:
                 had = bool(old and _is_graded(old))
                 if not had:
                     #  ★ 它可能**先前**作为「新作业」记在 tasks 里
@@ -334,6 +343,9 @@ def update(data: dict) -> dict:
                         n_g_upd += 1
                 continue        #  有成绩的就不再算「新作业」
 
+            if unpublished:
+                d["grades"].pop(k, None)
+
             #  ② 今天新布置的 —— 基线里完全没有这条
             #  ★ 注意：这里**不要**再写 elif 去处理「后来出分」的情形 ——
             #    那种情况上面 `if _is_graded(t)` 已经接走了，
@@ -341,13 +353,6 @@ def update(data: dict) -> dict:
             if old is None and k not in d["tasks"]:
                 d["tasks"][k] = _slim(t)
                 n_t += 1
-
-        #  ★ 把基线推进到「刚观测到的状态」。
-        #    否则同一次变化会在之后每次抓取里被反复报告（每天都算「新增」）。
-        #    只合并**本次真的看到**的键 —— 一次部分失败（某些课程没抓到）
-        #    不能把那些课的基线抹掉，否则下一轮会把它们的成绩全当成新的。
-        for k, t in cur.items():
-            d["base"][k] = _slim(t)
 
         #  基线不能无限长：课程/任务换掉以后老键再也没人用。
         #  超限就只留「本次还看得到的」+ 少量过时的（防止同一任务改名后
@@ -380,22 +385,28 @@ def drop_recalled(pairs) -> int:
       台账如果不动，界面上会一直挂着一条**已经不存在的成绩**，
       而且用户点进去也看不到（页面上已经没有了），只会觉得程序在乱报。
     """
-    if not pairs:
+    targets = {((course or "").strip(), (title or "").strip()) for course, title in pairs or ()}
+    if not targets:
         return 0
     with _lock:
         d = _load()
-        gs = d.get("grades") or {}
-        n = 0
-        for course, title in pairs:
-            k = f"t:{(course or '').strip()}|{(title or '').strip()}"
-            if k in gs:
-                gs.pop(k, None)
-                n += 1
-        if n:
-            d["grades"] = gs
+        def affected(item):
+            course = (item.get("course") or "").strip()
+            title = (item.get("title") or "").strip()
+            return (course, title) in targets or (course, "*") in targets
+
+        kept = {key: value for key, value in d["grades"].items() if not affected(value)}
+        removed = len(d["grades"]) - len(kept)
+        d["grades"] = kept
+        cleared_base = False
+        for item in d["base"].values():
+            if affected(item) and _is_graded(item):
+                item.update(graded=False, score="", level="", percent=None, score_num=None, score_max=None)
+                cleared_base = True
+        if removed or cleared_base:
             _save(d)
-            log.info("今日新增：撤下 %d 条已被收回的成绩", n)
-        return n
+            log.info("今日发现：撤下 %d 条已被收回的成绩", removed)
+        return removed
 
 
 def current() -> dict:

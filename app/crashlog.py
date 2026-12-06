@@ -54,6 +54,7 @@ from pathlib import Path
 LOG = None                      # 由 install() 注入 logging.getLogger()
 _FAULT_FILE = None              # faulthandler 的目标文件（必须长期持有）
 _MARKER = None                  # 「本次运行未正常结束」标记文件
+_OWN_MARKER: dict | None = None  # 只清理本进程成功建立的标记
 _INSTALLED = False
 _STATE = {"stage": "启动中", "started": time.time()}
 
@@ -372,12 +373,13 @@ def install(logger=None) -> None:
             except Exception:
                 pass
             faulthandler.enable(file=_FAULT_FILE, all_threads=True)
-            #  卡死 120 秒也 dump 一次（死锁、界面无响应时很有用）
-            try:
-                faulthandler.dump_traceback_later(120, repeat=True,
-                                                  file=_FAULT_FILE)
-            except Exception:
-                pass
+            # 周期栈转储曾在 WinForms/Python.NET 桥接运行时触发访问违例。
+            # 仅在明确诊断卡死时打开，原生异常的被动记录保持启用。
+            if os.environ.get("MBPK_DEBUG_WATCHDOG") == "1":
+                try:
+                    faulthandler.dump_traceback_later(120, repeat=True, file=_FAULT_FILE)
+                except Exception:
+                    pass
         except Exception:
             pass
     except Exception:
@@ -431,11 +433,13 @@ def mark_clean() -> None:
       （比如设置面板里的「退出程序」）—— **os._exit 不跑 atexit**，
       标记就会残留，下次启动就会误报「上次异常退出」。
     """
+    global _OWN_MARKER
     try:
-        if _MARKER and _MARKER.is_file():
-            _MARKER.unlink()
+        if _OWN_MARKER is not None and _MARKER and previous_crash() == _OWN_MARKER:
+            _MARKER.unlink(missing_ok=True)
     except Exception:
         pass
+    _OWN_MARKER = None
     _drop_own_fault_file()
 
 
@@ -451,14 +455,15 @@ def begin_run() -> dict | None:
       previous_crash() 就会恒为 True —— 每次启动都误报「上次异常退出」。
       （这个 bug 真的发生过，日志里连续两次启动都报了。）
     """
+    global _OWN_MARKER
     prev = previous_crash()
     try:
         if _MARKER is not None:
-            _MARKER.write_text(
-                json.dumps({"pid": os.getpid(),
-                            "at": time.strftime("%Y-%m-%d %H:%M:%S")},
-                           ensure_ascii=False),
-                encoding="utf-8")
+            from . import store
+
+            marker = {"pid": os.getpid(), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+            if store.write_json_atomic(_MARKER, marker, backup=False, compact=True):
+                _OWN_MARKER = marker
     except Exception:
         pass
     return prev

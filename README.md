@@ -1,7 +1,7 @@
 # ManageBac-packer
 
 - 整合 ManageBac 与希悦校园数据的 Windows 桌面小组件，面向国际部 / 国际学校学生。
-- 如有 issues，欢迎提交至 https://github.com/zhyunran/ManageBac-packer/issues
+- 如有问题，欢迎在 GitHub Issues 反馈。
 - 如需 iOS 版本，见 [CampusDesk](https://github.com/xuanqiwang645/CampusDesk)
 
 ---
@@ -23,6 +23,12 @@
 ### 用打包好的 exe
 
 双击 `ManageBac-packer.exe`。第一次会弹出登录页，填学校网址、账号、密码。
+
+下载的文件会自动保存到桌面的「学校资料」。
+
+- 「资料」按课程归档，保留原有文件夹层级。
+- 「作业」按作业归档，卡片和详情下载的附件存入同一个作业文件夹。
+- 「Teams 附件」集中存放从频道下载的文件。
 
 ### 从源码运行
 
