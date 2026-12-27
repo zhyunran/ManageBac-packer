@@ -8,6 +8,7 @@ import json
 import logging
 import threading
 import time
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -22,7 +23,7 @@ log = logging.getLogger(__name__)
 
 # ==================== 取数方式 ====================
 # "http"  —— 纯 HTTP 请求（默认；几秒内、稳定、开机预热无负担）
-# "browser" —— 通过 CDP 驱动真实 Edge（仅在 HTTP 失效时的退路）
+# "browser" —— 通过独立会话读取页面（仅在 HTTP 失效时的退路）
 FETCH_MODE = "http"
 
 _lock = threading.Lock()
@@ -33,7 +34,7 @@ _schedule_last_forced = False
 #    idle         还没抓过
 #    running      正在抓
 #    ok           正常，有数据
-#    empty        本次**成功**但确实没内容（任务与课程都是 0）
+#    empty        本次读到了成绩册，但还没有作业
 #    partial      部分读到（少数课程没抓到，其余已更新）
 #    unread       本次**没读到**（限速 / 网络错 / 解析失败），显示的是上次数据
 #    need_login   需要重新登录
@@ -223,6 +224,8 @@ def save_cache_now() -> None:
     with _lock:
         payload = {
             "updated": _state["updated"],
+            "partial": bool(_state["coverage"].get("courses_partial")) or _state["status"] == "partial",
+            "courses_partial": list(_state["coverage"].get("courses_partial") or []),
             "tasks": [t if isinstance(t, dict) else t.to_dict()
                       for t in _state["tasks"]],
             "courses": [c if isinstance(c, dict) else c.to_dict()
@@ -238,6 +241,19 @@ def save_cache_now() -> None:
 
 # ---------------------------------------------------------------- 缓存
 
+def _partial_message(names: list[str], courses: list[Course]) -> str:
+    """使用户能区分整门课的任务列表不全和单个成绩暂时缺失。"""
+    if not names:
+        return "部分课程未完整读取，显示上次保存的成绩"
+    first = names[0]
+    label = first if len(first) <= 32 else first[:31] + "…"
+    if len(names) > 1:
+        return f"「{label}」等 {len(names)} 门课未读完整，缺失项沿用上次数据"
+    if any(c.name == first and c.task_list_complete for c in courses):
+        return f"「{label}」有成绩暂未确认，沿用上次成绩"
+    return f"「{label}」任务列表未读完整，缺失项沿用上次数据"
+
+
 def load_from_cache() -> bool:
     cached = store.load_cache()
     _restore_schedule(cached.get("schedule") if cached else None)
@@ -249,17 +265,20 @@ def load_from_cache() -> bool:
         for raw in cached.get("courses", []):
             d = dict(raw)
             task_dicts = d.pop("tasks", [])
+            d["categories"] = [CategoryAverage(**cat) for cat in d.get("categories") or []]
             course = Course(**d)
             course.tasks = [Task(**t) for t in task_dicts]
             courses.append(course)
         # 刷新前也要用缓存里已知的提交与成绩状态判定手动标记。
         manual_done.apply(tasks)
         manual_done.apply(t for c in courses for t in c.tasks)
+        partial_names = (cached.get("courses_partial") or []) if cached.get("partial") else []
         _set(tasks=tasks, courses=courses,
             updated=cached.get("updated", ""),
-            summary=cached.get("summary", {}),
-            status="ok" if (tasks or courses) else "idle",
-            message="",
+            summary=summarize_courses(courses, (cached.get("summary") or {}).get("gpa_official")),
+            status="partial" if cached.get("partial") else ("ok" if (tasks or courses) else "idle"),
+            coverage={"courses_partial": partial_names},
+            message=_partial_message(partial_names, courses) if cached.get("partial") else "",
         )
         return True
     except Exception as e:
@@ -310,7 +329,7 @@ def refresh_courses_only(
       —— 到时又是「搜索页的成绩跟成绩页对不上」这种没人能查的 bug。
 
     【为什么重抓之后要重建 _state["tasks"]】
-      课程对象是被就地更新的，任务列表却是另一份数据。不重建的话，
+      课程更新后，首页任务列表仍是另一份数据。不重建的话，
       界面上其他页签仍是旧分数，只有搜索结果新 —— 同一屏里两个数字打架。
 
     返回：{"ok", "courses": [...], "changed": [...], "cooldown": 秒, "took_ms"}
@@ -324,7 +343,6 @@ def refresh_courses_only(
                        if (c.name or "").strip().casefold() in want]
         else:
             targets = list(courses)
-        old_msg = _state.get("message", "")
 
     if not targets:
         try:
@@ -362,12 +380,12 @@ def refresh_courses_only(
     for c in targets:
         before[c.name] = {(t.title or ""): (t.score or "") for t in c.tasks}
 
+    # 读取期间仍可轮询旧快照。等所有目标课程处理完再连同汇总一起发布。
+    refreshed = deepcopy(targets)
     try:
-        _fetch_courses_parallel(targets, workers=workers, retain_cached=True)
+        _fetch_courses_parallel(refreshed, workers=workers, retain_cached=True)
     except Exception as e:
         log.warning("按需刷新失败：%s", e)
-        with _lock:
-            _state["message"] = old_msg
         return {
             "ok": False, "courses": [], "changed": [], "cooldown": 0,
             "took_ms": int((time.time() - t0) * 1000),
@@ -375,19 +393,20 @@ def refresh_courses_only(
         }
 
     with _lock:
-        all_tasks = []
-        for c in _state["courses"]:
-            if not isinstance(c, Course):
-                continue
-            all_tasks.extend(c.tasks)
-        _state["tasks"] = all_tasks
-        _state["message"] = old_msg
+        # 如果与此同时完成了一次全量更新，保留较新的课程。
+        live_ids = {id(c) for c in _state["courses"]}
+        replacements = {id(old): new for old, new in zip(targets, refreshed) if id(old) in live_ids}
+        current = [replacements.get(id(c), c) for c in _state["courses"]]
+        _state["courses"] = current
+        _state["tasks"] = [t for c in current if isinstance(c, Course) for t in c.tasks]
+        _state["summary"] = summarize_courses(
+            [c for c in current if isinstance(c, Course)], _state["summary"].get("gpa_official"))
 
     apply_manual_marks()
     save_cache_now()
 
     changed = []
-    for c in targets:
+    for c in replacements.values():
         old = before.get(c.name, {})
         for t in c.tasks:
             title = t.title or ""
@@ -420,7 +439,7 @@ _refreshing = False
 def _run_refresh() -> None:
     """执行一次完整抓取。
 
-    用文件锁保证同一时刻只有一个进程在驱动 Edge
+    用文件锁保证同一时刻只有一个进程使用独立读取会话
     （桌面小组件与网页版看板可能同时开着）。
     抢不到锁时改为直接读缓存，避免两边互抢导致失败。
 
@@ -492,6 +511,12 @@ def _retry(fn, label: str, tries: int = 3, default=None, delay: float = 1.2):
     return default
 
 
+def _has_overall(course: Course) -> bool:
+    """区分明确的空总评和整个总评栏没读到。"""
+    return bool(course.overall_level or course.overall_percent is not None
+                or any(cat.name.strip().casefold() == "overall" for cat in course.categories))
+
+
 def _fetch_courses_parallel(courses: list[Course], workers: int = 3, *,
                             retain_cached: bool = False) -> list[Task]:
     """并行抓取多门课程（仅 HTTP 模式）。
@@ -525,8 +550,7 @@ def _fetch_courses_parallel(courses: list[Course], workers: int = 3, *,
                   if probe.overall_percent is not None: ...
 
           后果：**/units 成功、分类与总评都解出来了，只要任务页没抓到，
-          这些成绩就被整段丢掉。** 实测 ELA（class 11511734）就是这样：
-          它的 /units 能解出 Overall B 82.31%，但主页与 /core_tasks 双双
+          这些成绩就被整段丢掉。** 例如，某门课的 /units 有总评，但主页与 /core_tasks 双双
           SSL 超时 → probe.tasks 为空 → 成绩被丢 → 界面上那门课一直没有
           成绩，GPA 自然算不出来。而失败只往 report["notes"] 里写一行，
           用户完全看不到。
@@ -572,9 +596,9 @@ def _fetch_courses_parallel(courses: list[Course], workers: int = 3, *,
                         course.submitted_count = probe.submitted_count
                         course.late_count = probe.late_count
                         course.pending_count = probe.pending_count
-                if probe.overall_level:
+                # 同一次观测的等级和分数始终一起替换，不能把新 B 与旧 A 的百分数拼起来。
+                if _has_overall(probe):
                     course.overall_level = probe.overall_level
-                if probe.overall_percent is not None:
                     course.overall_percent = probe.overall_percent
                 if probe.tasks:
                     return course.tasks
@@ -606,6 +630,9 @@ def _fetch_courses_parallel(courses: list[Course], workers: int = 3, *,
     active: dict = {}          # future -> 课程名（正在读的）
 
     def _progress(final: bool = False) -> None:
+        # 按需刷新由搜索面板报告进度，不覆盖同期全量更新的状态栏。
+        if retain_cached:
+            return
         el = int(_t.time() - t0)
         names = list(active.values())[:3]
         who = ("正在读：" + "、".join(n[:8] for n in names)) if names else ""
@@ -737,9 +764,12 @@ def _make_session():
     """按 FETCH_MODE 创建取数会话。
 
     http    —— 纯 HTTP（默认）。会话过期会**自动重登一次**。
-    browser —— CDP 驱动真实 Edge。
+    browser —— 组件独立的网页读取会话。
     """
     if FETCH_MODE == "browser":
+        from . import browser
+        if browser.use_embedded():
+            return cdp.Session(headless=True)
         if not cdp.is_running(config.BROWSER_PROFILE_DIR):
             try:
                 cdp.launch(config.BROWSER_PROFILE_DIR, headless=True,
@@ -876,8 +906,9 @@ def _run_refresh_locked() -> None:
                        default=None)
                 all_tasks.extend(c.tasks)
 
-        if not all_tasks:
-            # 完全抓不到 → 很可能被限速；标记冷却，避免马上又重试
+        # 只有课程总评、尚无作业时，成绩册仍是有效的观测。
+        if not all_tasks and not any(_has_overall(c) for c in courses):
+            # 作业和总评都读不到，保持此前的缓存与重试策略。
             if httpclient.cooldown_remaining() <= 0:
                 httpclient.set_cooldown(60, "抓取返回 0 任务")
             load_from_cache()
@@ -927,8 +958,8 @@ def _run_refresh_locked() -> None:
             if still:
                 names = ", ".join(c.name for c in still)
                 log.warning("补抓后仍为空：%s", names)
-                # 失败比例过半 → 整轮不可靠，保留旧数据
-                if len(still) * 2 > len(courses):
+                # 任务大面积缺失，且这些课程连总评也未读到时，保留旧数据。
+                if len(still) * 2 > len(courses) and not any(_has_overall(c) for c in still):
                     load_from_cache()
                     _set(status="unread",
                          message=f"{len(still)}/{len(courses)} 门课程未读到，"
@@ -949,11 +980,11 @@ def _run_refresh_locked() -> None:
             prior = previous.get(c.class_id or c.name, {})
             retained = _retain_cached_tasks(c, [Task(**t) for t in prior.get("tasks", [])])
             if not c.task_list_complete and (c.tasks or prior.get("tasks")):
+                if not _has_overall(c):
+                    c.overall_percent = prior.get("overall_percent")
+                    c.overall_level = prior.get("overall_level", "")
                 if not c.categories:
                     c.categories = [CategoryAverage(**item) for item in prior.get("categories", [])]
-                if c.overall_percent is None:
-                    c.overall_percent = prior.get("overall_percent")
-                    c.overall_level = c.overall_level or prior.get("overall_level", "")
                 retained = True
             if retained and c.name not in partial_courses:
                 partial_courses.append(c.name)
@@ -987,6 +1018,8 @@ def _run_refresh_locked() -> None:
             "tasks": [t.to_dict() for t in all_tasks],
             "courses": [c.to_dict() for c in courses],
             "summary": summary,
+            "partial": bool(partial_courses),
+            "courses_partial": partial_courses,
             "schedule": _schedule_view(),
         }
         store.save_cache(payload)
@@ -1021,7 +1054,9 @@ def _run_refresh_locked() -> None:
             try:
                 _recalled = list(getattr(store, "LAST_RECALLED", []) or [])
                 if _recalled:
-                    today_new.drop_recalled(_recalled)
+                    today_new.drop_recalled(
+                        _recalled, active_urls=(t.url for t in observed_tasks if not t.grade_unpublished)
+                    )
             except Exception as _e:
                 log.debug("撤下已收回成绩失败：%s", _e)
             if n_g:
@@ -1054,17 +1089,17 @@ def _run_refresh_locked() -> None:
 
         msg = f"已更新：{len(all_tasks)} 个任务 / {len(courses)} 门课程"
         if partial_courses:
-            msg = f"部分课程未完整读取（{len(partial_courses)} 门），缺失处沿用已有数据"
+            msg = _partial_message(partial_courses, courses)
         if schedule_ready:
             msg += f" / 课表 {len(schedule['lessons'])} 节"
 
         #  「本次成功，但确实什么都没有」要单独说 ——
         #   不然用户看到「已更新： 0 个任务」会以为是读取出错了。
-        if all_tasks:
+        if all_tasks or partial_courses:
             st = "partial" if partial_courses else "ok"
         else:
             st = "empty"
-            msg = f"本次读取成功：没有待办，也没有课程（已读到 {len(courses)} 门课）"
+            msg = f"已读取 {len(courses)} 门课程，暂无作业。"
 
         _set(tasks=all_tasks, courses=courses, summary=summary,
             updated=payload["updated"], status=st, message=msg,
@@ -1079,7 +1114,7 @@ def _run_refresh_locked() -> None:
         #    ① 先试着生成「今天的晚报」（仅工作日 21:00 后、且今天还没生成过）
         #       —— 必须在存新快照**之前**做，否则 diff 会变成空
         #    ② 再把本次数据存为「上次快照」，供下次 diff 用
-        snapshot_data = {"tasks": payload["tasks"], "courses": payload["courses"], "status": "ok"}
+        snapshot_data = {"tasks": payload["tasks"], "courses": payload["courses"], "status": st}
         try:
             made = digest.ensure_today(snapshot_data)
             if made:
@@ -1095,6 +1130,7 @@ def _run_refresh_locked() -> None:
         try:
             today_new.update({
                 "tasks": [t.to_dict() for t in observed_tasks],
+                "previous_tasks": cached.get("tasks") or [],
                 "complete_courses": complete_courses,
             })
         except Exception as e:

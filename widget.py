@@ -3,7 +3,7 @@
 启动后：
   1. 立刻显示上次缓存（秒开）
   2. 后台自动刷新
-  3. 点击任意卡片 → 在你日常使用的 Edge 中打开对应网页
+  3. 点击任意卡片 → 交给系统默认浏览器打开对应网页
 
 用法：
     uv run widget.py
@@ -18,7 +18,6 @@ import shutil
 import sys
 import threading
 import time
-import webbrowser
 from pathlib import Path
 
 try:
@@ -36,6 +35,19 @@ from app import config, pipeline  # noqa: E402
 #  打开链接的硬超时（秒）。卡住就返回「超时」，界面据此弹窗，
 #  而不是「点了三分钟什么都没有」。
 OPEN_TIMEOUT = 25.0
+GRADE_MODES = ("letters", "gpa")
+
+
+def _grade_mode() -> str | None:
+    """未选择过时返回 None，适用于首次运行和首次升级。"""
+    for name in ("grade_mode.json", "grade_mode.json.bak"):
+        try:
+            pref = json.loads((config.DATA_DIR / name).read_text(encoding="utf-8"))
+            if isinstance(pref, dict) and pref.get("mode") in GRADE_MODES:
+                return pref["mode"]
+        except (OSError, ValueError):
+            continue
+    return None
 
 #  「正在打开」的运行状态。js_api 是**分线程**派发的，
 #  所以调用 open_url 的同时界面还能轮询 open_progress 显示已耗时。
@@ -52,6 +64,7 @@ _OPEN: dict = {
     "fallback": False,
     "note": "",
     "busy_rejections": 0,
+    "accepted_at": 0.0,
 }
 
 # ---------------- 日志 ----------------
@@ -195,6 +208,7 @@ class Api:
         self._window = None
         #  前端报到标志（见 win_ready 的说明）
         self._front_ready = False
+        self._reported_grade_mode = False
         self._warming = False
         self._served = False          # 前端是否已经成功拿到过数据
         self._relogging = False       # 是否正在自动重新登录
@@ -252,8 +266,13 @@ class Api:
             ec_names = ec_watch.load_names()
         except Exception:
             ec_names = []
+        grade_mode = _grade_mode()
+        if not self._reported_grade_mode:
+            self._reported_grade_mode = True
+            log.info("成绩统计初始化：%s", "已读取偏好" if grade_mode else "等待首次选择")
         return {
             "need_setup": not config.has_credentials(),
+            "grade_mode": grade_mode,
             "data_dir": str(config.ROOT),
             "frozen": bool(getattr(sys, "frozen", False)),
             #  ── 回填用（只有账号，没有密码）──
@@ -263,6 +282,16 @@ class Api:
             "has_schedule": bool(sch.get("login") and sch.get("password")),
             "ec_names": ec_names,
         }
+
+    def save_grade_mode(self, mode: str):
+        """与窗口尺寸、账号分别保存，换端口或清理网页缓存后仍有效。"""
+        from app.store import write_json_atomic
+
+        if mode not in GRADE_MODES:
+            return {"ok": False, "error": "请选择一种成绩统计方式。"}
+        if not write_json_atomic(config.DATA_DIR / "grade_mode.json", {"mode": mode}):
+            return {"ok": False, "error": "无法保存成绩统计方式，请检查磁盘空间或稍后重试。"}
+        return {"ok": True, "mode": mode}
 
     def save_schedule(self, login: str, password: str):
         """单独保存课表账号（引导页第 2 页）。
@@ -504,7 +533,7 @@ class Api:
     # ══════════ Teams / EC（English Corner）══════════
     #
     # ★ 说明：这块用的是「浏览器会话模式」——
-    #   启动组件自带的 Edge，你在里面正常登录 Teams，
+    #   组件使用独立的登录窗口，
     #   程序读页面上**已渲染**的消息。不导出任何令牌。
     #
     # ★ 为什么不做成自动同步
@@ -860,7 +889,7 @@ class Api:
         ★ 这是 EC 功能的**主入口**。整条链路：
 
             ① 从缓存里认出 EC 频道
-               （团队名含 Beijing 101，频道名含 ENGLISH CORNER / EC）
+               （频道名含 ENGLISH CORNER / EC）
             ② 打开 Teams 窗口（复用 profile —— SharePoint 的登录态在里面）
             ③ 逐个附件下载：
                  分享链接（`:b:`）→ 导航到预览页 → **页面内 fetch** 取字节
@@ -1058,54 +1087,53 @@ class Api:
             return {"ok": False, "error": str(e)}
 
     # ---- 窗口 ----
-    # ── 浏览器选择（0.5.2）──────────────────────────────
-    #  ★ 原来只能手改 data/browser.json，普通用户根本不知道有这个文件。
-    #    现在设置界面里就能选：自动 / Edge / Chrome / Brave / Chromium，
     def browser_get(self):
-        try:
-            #  widget.py 是顶层脚本（不是包），必须从 app 包导入
-            import app.browser as b              # noqa: F401
-        except Exception as _e:
-            return {"ok": False, "error": f"浏览器模块不可用：{_e}"}
+        """系统协议关联与组件的登录环境分别报告。"""
+        from app import browser, system_browser
 
-        inst = []
+        names = system_browser.names()
+        cur = config.BROWSER
         try:
-            inst = [{"key": k, "name": n, "path": str(p)}
-                    for k, n, p in b.installed()]
+            options = [{"key": key, "name": label} for key, label, _ in browser.installed()]
         except Exception:
-            pass
-        cur = str(getattr(config, "BROWSER", "auto") or "auto")
-        try:
-            active = b.find()
-        except Exception:
-            active = None
+            options = []
+        embedded = browser.use_embedded()
+        selected = next((item["name"] for item in options if item["key"] == cur), "")
+        legacy = config.LEGACY_BROWSER.lower()
         return {
-            "ok": True,
-            "browser": cur,
-            "reuse": False,
-            "reuse_note": "",
-            "installed": inst,
-            "active": b.display_name(active) if active else "",
-            "active_path": str(active) if active else "",
-            "default": b.default_browser_key() if hasattr(b, "default_browser_key") else "",
+            "ok": True, "system": names, "external": "system", "reuse": False,
+            "browser": cur if selected else "auto", "installed": options,
+            "active": "内置窗口" if embedded else selected or "自定义浏览器",
+            "legacy": next((i["key"] for i in options if i["key"] == legacy), ""),
+            "unavailable": embedded and cur not in ("auto", "default", "embedded"),
+            "managed": bool(os.environ.get("MBPK_BROWSER")),
         }
 
     def browser_set(self, browser="auto", reuse=False):
-        """写 data/browser.json。旧桥接调用仍可传 reuse，浏览器始终使用组件配置。"""
+        """更改独立登录方式。旧版配置原地保留，不更改 Windows 默认应用。"""
+        from app import browser as choices, schedule
         from app.store import write_json_atomic
 
+        key = str(browser or "auto").strip().lower()
+        if os.environ.get("MBPK_BROWSER"):
+            return {"ok": False, "error": "当前登录环境由 MBPK_BROWSER 指定"}
+        if key != "auto" and key not in {k for k, _, _ in choices.installed()}:
+            return {"ok": False, "error": "未检测到该浏览器，请选择内置窗口"}
+        if not self._teams_claim("open"):
+            return {"ok": False, "error": "正在使用登录环境，请等待本次读取结束"}
         try:
-            key = str(browser or "auto").strip() or "auto"
-            p = config.DATA_DIR / "browser.json"
-            if not write_json_atomic(p, {"browser": key, "reuse_profile": False}):
-                return {"ok": False, "error": "未能保存浏览器设置"}
-            #  运行时立刻生效，不用重启
+            if not write_json_atomic(config.DATA_DIR / "reader.json",
+                                     {"browser": key, "reuse_profile": False}):
+                return {"ok": False, "error": "未能保存登录环境"}
+            config.BROWSER_PROFILE_DIR = config.reader_profile(key)
+            schedule.PROFILE = config.reader_profile(key, "schedule-profile")
             config.BROWSER = key
-            log.info("浏览器设置已保存：%s", key)
             return {"ok": True, "browser": key, "reuse": False}
-        except Exception as e:
-            log.warning("保存浏览器设置失败：%s", e)
-            return {"ok": False, "error": str(e)}
+        except Exception:
+            log.exception("保存登录环境失败")
+            return {"ok": False, "error": "登录环境保存失败"}
+        finally:
+            self._teams_release()
 
     # ── 崩溃诊断（0.5.2）────────────────────────────────
     def crash_status(self):
@@ -1526,29 +1554,9 @@ class Api:
         except Exception:
             return 0, 0
 
-    # ---- 跳转：用**组件自己的** Edge（已经登录过）----
     def open_url(self, url: str):
-        """打开链接 —— 带进度、防重复、超时会如实报错。
-
-        【为什么现在需要这一套】
-          点击之后界面原本没有任何反馈：成功与否、要等多久，全不知道。
-          人遇到「点了没反应」的第一反应就是再点几次 —— 实测一次操作里
-          同一个链接被打开了十几次，Edge 被拖出一屏进程。
-          而如果里面的 PowerShell 枚举恰好卡住，调用会一直不返回，
-          界面就是「点了三分钟什么都没有」。
-
-          现在：
-            · 状态记在 _OPEN 里，界面用 open_progress() 轮询，能显示
-              「正在打开…… 已耗时 N 秒」
-            · 上一次还没结束，新的请求直接拒绝并告诉界面「请稍候」
-            · 真正的工作放在线程里，主线程带 25 秒硬超时 ——
-              卡住就返回「超时」，界面据此弹窗，而不是无限等待
-
-        ★ 用组件自己的 Edge profile 打开（不是系统默认浏览器）：
-          抓数据用的就是那个 profile，登录态在里面 ——
-          所以点进去直接就是登录状态，不用再输一遍账号密码。
-        """
-        if not url:
+        """将网页交给系统处理，保留超时和连点保护。"""
+        if not isinstance(url, str) or not url:
             return {"ok": False, "error": "没有可打开的链接"}
 
         with _OPEN_LOCK:
@@ -1562,6 +1570,11 @@ class Api:
                     "elapsed": waited,
                     "error": f"正在打开上一个链接，请稍候（已 {waited:.0f} 秒）",
                 }
+            # Shell 可在十几毫秒内返回，浏览器窗口仍在启动。
+            if (_OPEN["ok"] and _OPEN["url"] == url
+                    and time.monotonic() - _OPEN["accepted_at"] < 1.5):
+                return {"ok": True, "how": "system", "duplicate": True,
+                        "seq": _OPEN["seq"], "elapsed": _OPEN["elapsed"]}
             _OPEN.update(
                 seq=_OPEN["seq"] + 1,
                 running=True,
@@ -1595,7 +1608,7 @@ class Api:
                 "elapsed": OPEN_TIMEOUT,
                 "error": f"打开超时：{OPEN_TIMEOUT:.0f} 秒没有响应。可能是浏览器或系统调用卡住了。",
             }
-            log.warning("打开超时（%.0f 秒）：%s", OPEN_TIMEOUT, url[:120])
+            log.warning("打开网页超时（%.0f 秒）", OPEN_TIMEOUT)
         else:
             result = box.get("r") or {"ok": False, "error": "没有拿到结果"}
 
@@ -1604,6 +1617,7 @@ class Api:
                 running=False,
                 elapsed=round(time.time() - _OPEN["started"], 1),
                 ok=bool(result.get("ok")),
+                accepted_at=time.monotonic() if result.get("ok") else 0.0,
                 how=result.get("how", ""),
                 error=result.get("error", ""),
                 fallback=bool(result.get("fallback")),
@@ -1988,13 +2002,14 @@ class Api:
             log.exception("下载失败")
             self._notify({"ok": False, "error": "下载未完成，请检查下载目录或稍后重试"}, filename)
 
-    def open_folder(self, path: str):
+    def open_folder(self, path: str = ""):
         try:
             from app import download as dl
 
             dl.open_folder(path)
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            log.warning("打开下载文件夹失败：%s", exc)
+            return {"ok": False, "error": "无法打开下载文件夹，请检查文件夹是否已移动或不可访问。"}
         return {"ok": True}
 
     # ---- 内部：结果提示 ----
@@ -2004,7 +2019,8 @@ class Api:
             import webview as _wv
 
             if res.get("ok"):
-                folder = (res.get("folder") or "").replace("\\", "\\\\")
+                # json.dumps 会处理 Windows 路径中的反斜杠，手动转义会重复。
+                folder = str(res.get("folder") or "")
                 _wv.windows[0].evaluate_js(f"window.downloadDone && window.downloadDone("
                     f"{json.dumps(res.get('count', 0))}, "
                     f"{json.dumps(res.get('total', 0))}, "
@@ -2042,13 +2058,7 @@ class Api:
 # ══════════════════════════════════════════════════════════════════
 
     def browser_health(self):
-        """浏览器依赖体检：Edge / WebView2 / 独立配置目录。
-
-        ★ 为什么值得单独一个接口：`msedge.exe`（抓取与跳转）和 WebView2
-          运行时装（界面渲染）是**两个独立组件**。企业机器上「有 WebView2
-          没有 Edge」很常见 —— 此时界面照常打开、什么都不报错，但跳转、
-          Teams、EC 名单、附件下载会一起静默失灵。
-        """
+        """检查桌面运行时和当前登录环境。"""
         try:
             from app import edge
             return edge.browser_health()
@@ -2153,49 +2163,8 @@ class Api:
                     "oldest": "", "newest": ""}
 
     def _do_open(self, url):
-        """真正去打开一个链接（由 open_url 放进线程里调用）。
-
-        失败路径全部返回结构化结果，让界面能弹出具体原因，
-        而不是只留一个「没反应」。
-        """
-        try:
-            from app import safelink
-            safe = safelink.sanitize(url)
-        except Exception as e:
-            log.warning("链接校验异常：%s", e)
-            return {"ok": False, "how": "error", "error": "无法校验链接，请重新获取原网页地址"}
-
-        if not safe:
-            log.warning("已阻止打开不安全链接：%s", url[:160])
-            return {"ok": False, "blocked": True,
-                    "error": "这个链接可能是「退出/删除」类操作，为安全起见没有打开"}
-
-        no_edge = False
-        try:
-            from app import opener
-            r = opener.open_in_own_profile(safe, reuse=True)
-            if r.get("ok"):
-                log.info("打开（%s）：%s", r.get("how"), safe[:140])
-                return {"ok": True, "how": r.get("how")}
-            no_edge = r.get("how") == "no_edge"
-            log.warning("自带 profile 打开失败（%s），退回系统浏览器",
-                        r.get("error") or r.get("how"))
-        except Exception as e:
-            log.warning("自带 profile 打开异常，退回系统浏览器：%s", e)
-
-        try:
-            if not webbrowser.open(safe, new=2):
-                return {"ok": False, "how": "error", "error": "系统默认浏览器未接受打开请求"}
-            log.info("打开（系统浏览器）：%s", safe[:140])
-            return {
-                "ok": True, "how": "system", "fallback": True,
-                "no_edge": no_edge,
-                "note": "已交给系统默认浏览器打开，可能需要重新登录",
-            }
-        except Exception as e:
-            log.warning("打开失败：%s", e)
-            return {"ok": False, "how": "error", "error": str(e)}
-
+        from app import system_browser
+        return system_browser.open_page(url)
 
     def db_health(self):
         """本地关键状态的体检：成绩历史库 + 凭据文件。
@@ -2255,7 +2224,7 @@ class Api:
         from app import download
 
         try:
-            folder = download.download_root() / "Teams 附件"
+            folder = download.teams_root()
             folder.mkdir(parents=True, exist_ok=True)
             os.startfile(str(folder))   # noqa: S606
             return {"ok": True}
@@ -2383,15 +2352,12 @@ def _log_env_info() -> None:
             pass
         log.info("  WebView2：%s", wv or "未检测到（界面会打不开）")
 
-        #  浏览器（跳转 / Teams / 附件下载依赖）
         try:
-            import app.browser as _b
-            p = _b.find()
-            log.info("  浏览器：%s（%s）", _b.display_name(p), p)
-            inst = [n for _k, n, _p in _b.installed()]
-            log.info("  已安装：%s", "、".join(inst) or "一个都没有")
-        except Exception as e:
-            log.info("  浏览器：检测失败（%s）", e)
+            from app import browser, system_browser
+            log.info("  网页打开方式：跟随系统（%s）", system_browser.names()["https"] or "默认应用")
+            log.info("  组件登录环境：%s", "内置窗口" if browser.use_embedded() else "兼容模式")
+        except Exception:
+            log.info("  未能取得浏览器名称，仍交给系统处理网页")
 
         #  目录可写性（受限机器上 data 目录可能写不进去）
         for label, d in (("数据目录", config.DATA_DIR),
@@ -2455,8 +2421,8 @@ def _show_missing_webview2() -> None:
 
     # 打开下载页
     try:
-        import webbrowser
-        webbrowser.open(WEBVIEW2_URL)
+        from app import system_browser
+        system_browser.open_page(WEBVIEW2_URL)
     except Exception:
         pass
 
@@ -3210,12 +3176,12 @@ def _frontend_signature() -> str:
                 文件时间戳每次都不同。算 mtime 就每次都清缓存，
                 白清一遍，冷启动还变慢。
 
-      内容哈希 —— 三个前端文件不变，签名就不变（缓存照用，冷启动快）；
+      内容哈希 —— 前端文件不变，签名就不变（缓存照用，冷启动快）；
                 只要其中一个字节变了，签名就变（缓存必清）。
                 与版本号、解压目录、时间戳都无关。
     """
     h = hashlib.sha1()
-    for name in ("index.html", "app.css", "app.js"):
+    for name in ("index.html", "app.css", "grade_view.js", "app.js", "vendor/klinecharts.min.js"):
         h.update(name.encode("utf-8"))
         try:
             h.update((config.WEB_DIR / name).read_bytes())
@@ -3379,16 +3345,12 @@ def main() -> int:
         except Exception:
             pass
 
-    #  ★ 浏览器依赖体检（WebView2 与 Chromium 浏览器是两个独立组件）★
-    #    企业机器上「有 WebView2 没有 Edge」很常见：界面照常打开、
-    #    什么都不报错，但跳转、Teams、EC 名单、附件下载会一起静默失灵。
+    # 内置读取使用主界面已有的运行时，兼容模式才额外检查所选浏览器。
     try:
         from app import edge as _edge
         _bh = _edge.browser_health()
         if _bh.get("ok"):
-            log.info("浏览器依赖正常：%s=%s",
-                     _bh.get("browser_name") or "浏览器",
-                     _bh.get("browser_path", "")[:80])
+            log.info("登录环境正常（%s）", _bh.get("browser_name") or "组件窗口")
         else:
             log.warning("浏览器依赖缺失（%s）：%s",
                         ",".join(_bh.get("missing") or []),
@@ -3671,4 +3633,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    finally:
+        # 包含开机预热模式。未使用内置读取器时不额外加载运行时。
+        reader = sys.modules.get("app.embedded_reader")
+        if reader is not None:
+            reader.shutdown()

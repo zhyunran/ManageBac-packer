@@ -1,26 +1,4 @@
-"""「打开原网页」的可见性回归测试。
-
-用户反馈
---------
-「你自己试试打开原网页？没反应，还显示打开了。」
-
-根因
-----
-抓取用的 Edge 是 ``--headless`` 起的 —— 它**没有窗口**。
-点跳转时通过 CDP 往这个实例里新开标签：调用确实成功，接口如实返回
-「已打开」，但标签开在一个看不见的浏览器里。界面于是出现
-「提示打开了、屏幕毫无变化」。
-
-修法
-----
-① 先用 CDP 的 ``/json/version`` 判断在跑的实例是不是无头
-   （无头实例的 User-Agent 里带 ``Headless``）
-② 是 → 收掉它，另起一个**可见窗口**
-   （同一个 user-data-dir 有单实例锁，不能并存）
-③ 不是 → 新开标签，并把窗口叫到前面（最小化的先还原）
-
-本测试盯住 ① 的判定与 ③ 的分支，不启真浏览器。
-"""
+"""兼容登录模式复用可见窗口，后台实例只用于读取。普通网页的跳转另测。"""
 from __future__ import annotations
 
 import pathlib
@@ -57,10 +35,11 @@ NORMAL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 def main() -> int:
     print("=" * 76)
-    print("  打开原网页：无头实例判定与分支")
+    print("  组件登录窗口可见性")
     print("=" * 76)
 
-    from app import opener
+    from app import browser, cdp, opener
+    from unittest.mock import patch
 
     real = opener._cdp_json
 
@@ -109,7 +88,7 @@ def main() -> int:
 
             @staticmethod
             def is_edge_running(prof):
-                return True
+                return calls["closed"] == 0
 
             @staticmethod
             def launch_edge(prof, headless=False, url=None, debug_port=True):
@@ -139,50 +118,46 @@ def main() -> int:
 
         opener._focus_browser_window = fake_focus
 
-        #  装一个假的 cdp 模块，记录有没有去关无头实例
-        import types
-        fake_cdp = types.ModuleType("app.cdp")
-        fake_cdp.close_profile_browser = lambda prof, timeout=12: (
-            calls.__setitem__("closed", calls["closed"] + 1) or 1)
-        fake_cdp.list_profile_pids = lambda prof: []
-        sys.modules["app.cdp"] = fake_cdp
-        real_cdp = getattr(opener, "cdp", None)
+        def record_close(prof, timeout=12):
+            calls["closed"] += 1
+            return 1
 
-        opener._cdp_json = fake_json({"User-Agent": HEADLESS_UA})
-        r = opener.open_in_own_profile("https://x.test/a", reuse=True)
-        chk(r.get("ok") is True, "整体返回成功", r)
-        chk(r.get("how") == "launched",
-            f"走的是「新起可见窗口」这条路（how={r.get('how')}）", r.get("how"))
-        chk(calls["new_tab"] == 0,
-            f"没有往无头实例里开标签（new_tab={calls['new_tab']}）",
-            calls["new_tab"])
-        chk(calls["closed"] >= 1, f"把无头实例收掉了（{calls['closed']} 次）",
-            calls["closed"])
-        chk(calls["launched"] == 1, f"新起了 {calls['launched']} 个进程",
-            calls["launched"])
-        chk(calls.get("headless_arg") is False,
-            "新起的实例**不是**无头（headless=False）",
-            calls.get("headless_arg"))
-        chk(calls["focus"] >= 1, "并尝试把窗口叫到前面", calls["focus"])
+        with (patch.object(browser, "use_embedded", return_value=False),
+              patch.object(opener.config, "ensure_dirs"),
+              patch.object(cdp, "close_profile_browser", side_effect=record_close)):
+            opener._cdp_json = fake_json({"User-Agent": HEADLESS_UA})
+            r = opener.open_in_own_profile("https://x.test/a", reuse=True)
+            chk(r.get("ok") is True, "整体返回成功", r)
+            chk(r.get("how") == "launched",
+                f"走的是「新起可见窗口」这条路（how={r.get('how')}）", r.get("how"))
+            chk(calls["new_tab"] == 0,
+                f"没有往无头实例里开标签（new_tab={calls['new_tab']}）",
+                calls["new_tab"])
+            chk(calls["closed"] >= 1, f"把无头实例收掉了（{calls['closed']} 次）",
+                calls["closed"])
+            chk(calls["launched"] == 1, f"新起了 {calls['launched']} 个进程",
+                calls["launched"])
+            chk(calls.get("headless_arg") is False,
+                "新起的实例**不是**无头（headless=False）",
+                calls.get("headless_arg"))
+            chk(calls["focus"] >= 1, "并尝试把窗口叫到前面", calls["focus"])
 
-        # ── ③ 有窗口时复用 + 前置 ──
-        print("\n── ③ 有窗口的实例：复用标签并前置 ──")
-        calls.update({"new_tab": 0, "closed": 0, "launched": 0, "focus": 0})
-        opener._cdp_json = fake_json({"User-Agent": NORMAL_UA})
-        r2 = opener.open_in_own_profile("https://x.test/b", reuse=True)
-        chk(r2.get("how") == "reused",
-            f"走复用这条路（how={r2.get('how')}）", r2.get("how"))
-        chk(calls["new_tab"] == 1, "新开了一个标签", calls["new_tab"])
-        chk(calls["closed"] == 0, "没有关掉可见实例", calls["closed"])
-        chk(calls["focus"] >= 1, "把窗口叫到前面了", calls["focus"])
-        chk(r2.get("focused") is True, "结果里带上 focused=True", r2.get("focused"))
+            # ── ③ 有窗口时复用 + 前置 ──
+            print("\n── ③ 有窗口的实例：复用标签并前置 ──")
+            calls.update({"new_tab": 0, "closed": 0, "launched": 0, "focus": 0})
+            opener._cdp_json = fake_json({"User-Agent": NORMAL_UA})
+            r2 = opener.open_in_own_profile("https://x.test/b", reuse=True)
+            chk(r2.get("how") == "reused",
+                f"走复用这条路（how={r2.get('how')}）", r2.get("how"))
+            chk(calls["new_tab"] == 1, "新开了一个标签", calls["new_tab"])
+            chk(calls["closed"] == 0, "没有关掉可见实例", calls["closed"])
+            chk(calls["focus"] >= 1, "把窗口叫到前面了", calls["focus"])
+            chk(r2.get("focused") is True, "结果里带上 focused=True", r2.get("focused"))
 
         opener._focus_browser_window = real_focus
         opener._cdp_new_tab = real_new
         opener._cdp_activate = real_activate
         opener.edge = real_edge
-        if real_cdp is None:
-            sys.modules.pop("app.cdp", None)
 
     finally:
         opener._cdp_json = real

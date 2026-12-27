@@ -3,7 +3,7 @@
 【完整链路（每一段都是实测验证过的）】
 
     ① 进 EC 频道
-         Teams → Beijing 101 High School → ENGLISH CORNER ROSTER
+         Teams → 学校团队 → ENGLISH CORNER ROSTER
          深度链接 `_#/l/channel/{id}` 直达，不用点。
 
     ② 读附件卡
@@ -34,7 +34,7 @@
 【怎么找 EC 频道】
 
     不写死频道 id（会变）。按名字找：
-      团队名含 `Beijing 101`，频道名含 `ENGLISH CORNER` / `EC`。
+      频道名含 `ENGLISH CORNER` / `EC`。
     找不到就如实说找不到，不猜。
 """
 from __future__ import annotations
@@ -212,9 +212,9 @@ def download_and_extract(*, verbose: bool = False,
 
     #  ── 开浏览器（复用 profile 里的 SharePoint 登录态）──
     from app import teams_reader
-    say("正在打开 Teams 窗口…")
-    if not teams_reader.open_teams(headless=False):
-        return {"ok": False, "note": "打不开 Teams 窗口",
+    say("正在连接组件的 Teams 会话…")
+    if not teams_reader.open_teams(headless=True):
+        return {"ok": False, "note": "组件的 Teams 会话暂未就绪，请稍后重试",
                 "downloaded": 0, "extracted": 0, "pdfs": []}
     teams_reader.wait_teams_ready(timeout=120, quiet=True)
 
@@ -228,7 +228,7 @@ def download_and_extract(*, verbose: bool = False,
             break
         time.sleep(4)
     if not page:
-        return {"ok": False, "note": "拿不到浏览器页面",
+        return {"ok": False, "note": "暂时无法读取组件的 Teams 页面",
                 "downloaded": 0, "extracted": 0, "pdfs": []}
 
     out_dir = download.ec_download_root()
@@ -277,13 +277,9 @@ def download_and_extract(*, verbose: bool = False,
             #  而且**不能**说「重试就行」（实测：不做完安全设置就一直不行）。
             if r.get("kind") == "need_login":
                 mfa = r.get("host") == "login.microsoftonline.com"
-                note = ("这份在站点文档库里，这个链接需要 Microsoft 的"
-                        "二次验证（MFA）。实测：在浏览器里打开一次"
-                        "该链接并**完成安全信息设置**后就能下；"
-                        "没设置完之前，重试也不会通"
+                note = ("请在组件的登录窗口中完成 Microsoft 验证，再重试下载"
                         if mfa else
-                        f"需要先登录 {r.get('host') or 'SharePoint'}"
-                        "（在浏览器里打开一次那个链接即可）")
+                        f"请在组件的登录窗口中登录 {r.get('host') or 'SharePoint'}，再重试下载")
             say(f"      下载失败：{note}")
             if r.get("kind") == "need_login":
                 need_login.append(name)

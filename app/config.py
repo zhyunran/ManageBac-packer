@@ -250,8 +250,6 @@ DATA_DIR = ROOT / "data"                 # 登录态 / 缓存 / 数据库
 #  静态资源（只读）—— 打包后在临时解压目录，**不能往这里写**
 WEB_DIR = RES_DIR / "web"
 LOG_DIR = ROOT / "logs"
-# 组件自己的浏览器数据目录（登录态存这里，与日常 Edge 完全隔离）
-BROWSER_PROFILE_DIR = DATA_DIR / "browser-profile"
 STATE_FILE = DATA_DIR / "state.json"     # Playwright storage_state
 CACHE_FILE = DATA_DIR / "cache.json"     # 最近一次抓取结果
 DB_FILE = DATA_DIR / "grades.db"         # 成绩历史库（SQLite）
@@ -300,30 +298,38 @@ AUTO_LOGIN_MIN_GAP = 5 * 60
 #  上次抓取标记为 partial（到时间上限被截断）时，本次自动走全量。
 TEAMS_INCREMENTAL = True
 
-# ---------- 用哪个浏览器（0.5.2）----------
-#  ★ 以前写死 Edge（只认 msedge.exe）★
-#    后果很实在：用户日常用 Chrome、Teams 只在 Chrome 里登录过，
-#    程序却硬要 Edge，逼他再去 Edge 登一次 —— 这不是通用程序该有的行为。
-#
-#  auto          自动（默认）：优先**系统默认浏览器**，再 Edge → Chrome → Brave → Chromium
-#  edge/chrome/brave/chromium   指定某一款
-#  C:\路径\xxx.exe             直接指定可执行文件
-#  环境变量 MBPK_BROWSER 可覆盖（不用改文件）。
-BROWSER = os.environ.get("MBPK_BROWSER", "auto")
+# 网页一律由 Windows 处理。这里只设置用于登录与读取的独立会话。
+def _browser_choice(directory: Path) -> tuple[str, str]:
+    def read(name):
+        try:
+            entry = json.loads((directory / name).read_text("utf-8-sig"))
+            if isinstance(entry, dict):
+                return str(entry.get("browser") or "").strip()
+        except (OSError, ValueError):
+            pass
+        return ""
 
-#  ★ 也支持用文件配置，免得逼用户去设环境变量 ★
-#    data/browser.json：{"browser": "chrome"}
-#    旧配置的 reuse_profile 键可保留，浏览器始终使用组件自己的数据目录。
-#    环境变量优先级更高（临时试验用）。
-try:
-    _bf = (DATA_DIR / "browser.json")
-    if _bf.is_file():
-        _bd = json.loads(_bf.read_text(encoding="utf-8")) or {}
-        if isinstance(_bd, dict):
-            if not os.environ.get("MBPK_BROWSER") and _bd.get("browser"):
-                BROWSER = str(_bd["browser"]).strip()
-except Exception:
-    pass
+    # 旧设置混合了网页跳转和后台读取。保留旧环境供用户选回，不继承强制跳转。
+    legacy = read("browser.json")
+    selected = os.environ.get("MBPK_BROWSER") or read("reader.json") or "auto"
+    return legacy, selected
+
+
+LEGACY_BROWSER, BROWSER = _browser_choice(DATA_DIR)
+
+
+def reader_profile(key: str, name: str = "browser-profile") -> Path:
+    """不同品牌不共用配置目录。选择原来的浏览器可以继续使用原目录。"""
+    key = str(key or "auto").lower()
+    if key in ("auto", "default", "embedded", LEGACY_BROWSER.lower()):
+        return DATA_DIR / name
+    # 仅使用受支持的短名称作为子目录，外部路径不能影响目录层级。
+    if not key.isascii() or not key.isalnum():
+        key = "custom"
+    return DATA_DIR / "reader-compat" / key / name
+
+
+BROWSER_PROFILE_DIR = reader_profile(BROWSER)
 
 
 def ensure_dirs() -> None:

@@ -81,20 +81,9 @@ function dueTag(d){
 }
 
 /* ══════════════════════════════════════════════════════════════
-   打开原网页：进度提示 + 防重复 + 失败弹窗（0.5.2 补充）
-
-   【为什么要有这一套】
-     原来点下去之后界面没有任何反馈 —— 不知道在等、成功了、还是失败了。
-     人一旦看不到反应就会反复点：实测一次操作里同一个链接被打开了十几次，
-     Edge 被拖出一屏进程。更糟的是内部若卡住，调用干脆不返回，
-     界面上就是「点了三分钟什么都没有」。
-
-   现在：
-     · 点下去立刻出现进度卡，实时写「已耗时 N 秒」
-     · 上一次还没结束，再次点击直接说明「请稍候」，不会再起一次
-     · 失败 / 超时 → 弹出窗口写明原因，并可「重试」
-     · 降级到系统浏览器也弹窗说明（需要重新登录），不再只是一闪而过的 toast
+   网页交给操作系统，保留进度指示、超时和错误重试。
    ══════════════════════════════════════════════════════════════ */
+let OPEN_SEQUENCE = 0;
 let OPEN_BUSY = false;        /* 是否已有一次打开在等结果 */
 let OPEN_T0 = 0;              /* 本次开始时刻 */
 let OPEN_TIMER = null;        /* 秒数刷新定时器 */
@@ -268,15 +257,8 @@ function opHandleResult(r, err, url){
     return;
   }
   if(r.ok){
-    if(r.fallback){
-      opDialog({kind:'info', title:'已在系统默认浏览器打开',
-        msg: r.note || '需要重新登录。',
-        meta: '组件自带的浏览器没能打开这个链接，因此改用了系统默认浏览器。'});
-    }else{
-      const s = (typeof r.elapsed === 'number')
-        ? '（' + r.elapsed.toFixed(1) + ' 秒）' : '';
-      toast('已打开' + s, 'ok', '');
-    }
+    const note = r.duplicate ? '刚刚已交给默认浏览器，请稍候' : '已交给系统默认浏览器';
+    toast(note, 'ok', '');
     return;
   }
   /* 失败：把「等了多久 / 为什么」都写出来 */
@@ -306,19 +288,24 @@ function openURL(u){
 
   /*  纯预览页（file://，没有桥）→ 直接开新窗口。
      这种路径也要给反馈，否则同样是「点了没反应」。 */
-  if(!(hasBridge() && window.pywebview?.api?.open_url)){
-    window.open(u, '_blank');
-    toast('已在新窗口打开', 'ok', '');
+  if(!window.pywebview?.api?.open_url){
+    if(isWebMode() && /^https?:\/\//i.test(u)){
+      window.open(u, '_blank', 'noopener,noreferrer');
+    }else{
+      opDialog({kind:'error', title:'暂时无法打开网页',
+        msg:'组件正在初始化，请稍后重试。', retryUrl:u});
+    }
     return;
   }
 
+  const sequence = ++OPEN_SEQUENCE;
   OPEN_BUSY = true;
   OPEN_T0 = Date.now();
   opShow(u);
   OPEN_TIMER = setInterval(opTick, 250);
 
   const finish = (r, err) => {
-    if(!OPEN_BUSY) return;                 /* 已经收过尾了 */
+    if(!OPEN_BUSY || sequence !== OPEN_SEQUENCE) return;
     OPEN_BUSY = false;
     if(OPEN_GUARD){ clearTimeout(OPEN_GUARD); OPEN_GUARD = null; }
     opHide();
@@ -487,23 +474,19 @@ function apiAutostartUninstall(){
    而且信息量大（整体 + 每门课 + 每门课的分类和最近几次）。
     折叠状态存在内存里，切页不丢；但刷新页面会重置（有意的，
      因为每次看分时想关注的课不一样，不想被上次的状态绑住）。 */
-let gpaOpen = {};              /* { 课程名: true } */
+const gpaOpen = new Set();
+let gradeFilter = 'all';
 
-/*  百分制 → 4.0 换算表（与后端 gpa.PERCENT_BANDS 一致：
-    0.5.1 校准后 D 线是 65，65 以下一律 0.0）。
-
-    ★ 单一来源：GPA 页那张说明表也由它生成（见 gpaNote）。
-      0.5.1 时表格是手写的，算法改了表格没跟着改（还写着 63+/60+），
-      用户照着表格自己算，跟显示的对不上。共用一份常量就不会再漂。 */
-const GPA_BANDS = [
-  [93, 4.0], [90, 3.7], [87, 3.3], [83, 3.0], [80, 2.7], [77, 2.3],
-  [73, 2.0], [70, 1.7], [67, 1.3], [65, 1.0],
-];
-
-function estOf(p){
-  if(p == null) return null;
-  for(const [lo,g] of GPA_BANDS) if(p >= lo) return g;
-  return 0.0;
+function gradeModeChanged(){
+  gradeFilter = 'all';
+  if(DATA) renderStats((DATA.tasks || []).map(liveTask));
+  const host = $('#page-gpa');
+  if(host) host.scrollTop = 0;
+  if(curTab === 2) renderGpaPage();
+  else if(host){
+    histDispose();
+    host.replaceChildren();
+  }
 }
 
 /*  ══════════ 目标模拟（0.5.2）══════════
@@ -624,7 +607,7 @@ let HIST = {
   data: null, course: '', start: '', end: '',
   fold: false,               /* 折叠没有成绩的日子 */
   shape: 'candle',           /* candle = K 柱 | area = 折线 */
-  chart: null, key: '', view: [],
+  chart: null, key: '', view: [], request: 0,
 };
 
 const HIST_PALETTE = { up: '#4f8a70', down: '#c47768', flat: '#9aa3a0' };
@@ -680,7 +663,7 @@ function histCardHTML() {
     .join('');
 
   return `<div class="sec histsec"><div class="sechead">
-      <span class="t">${icon('i-chart','sm inl')}成绩走势</span>
+      <span class="t">${icon('i-chart','sm inl')}GPA 参考走势</span>
       <span class="cnt">${nPts ? nPts + ' 天' : '—'}</span>
       <span class="flex"></span></div>
     <div class="secinner">
@@ -980,21 +963,21 @@ function histBindWheel() {
 }
 
 function loadHistory() {
+  const request = ++HIST.request;
   apiHistory(HIST.course, HIST.start, HIST.end, 'day').then(d => {
-    /*  只用分段口径（4.0 档位）。曾经还有个「线性」口径，
-        两种折算画出来肉眼几乎一样、还让人以为是切换坏了，已经去掉。 */
+    const box = $('#page-gpa .histsec');
+    if (request !== HIST.request || GradeView.letters || !box) return;
     HIST.data = d || { points: [], course_names: [] };
-    const host = $('#page-gpa');
-    const box = host ? host.querySelector('.histsec') : null;
-    if (box && box.parentNode) {
-      const tmp = document.createElement('div');
-      tmp.innerHTML = histCardHTML();
-      box.parentNode.replaceChild(tmp.firstElementChild, box);
-    }
     histDispose();
+    const tmp = document.createElement('div');
+    tmp.innerHTML = histCardHTML();
+    box.replaceWith(tmp.firstElementChild);
     bindHistory();
-    setTimeout(histMount, 30);
-  }).catch(() => {});
+    requestAnimationFrame(() => { if (request === HIST.request) histMount(); });
+  }).catch(() => {
+    const box = $('#histChart');
+    if (request === HIST.request && box) box.textContent = '成绩走势暂时无法读取。';
+  });
 }
 
 function bindHistory() {
@@ -1037,140 +1020,103 @@ function bindHistory() {
       });
     });
   }
-  window.addEventListener('resize', () => {
-    if (HIST.chart) { try { HIST.chart.resize(); } catch (_) {} }
-  }, { passive: true });
 }
 
-function ensureHistCard() {
-  const host = $('#page-gpa');
-  if (!host) return;
-  if (host.querySelector('.histsec')) { bindHistory(); return; }
-  const inner = host.querySelector('.secinner') || host;
-  const tmp = document.createElement('div');
-  tmp.innerHTML = histCardHTML();
-  inner.parentNode.insertBefore(tmp.firstElementChild, inner);
-  bindHistory();
-}
+window.addEventListener('resize', () => {
+  if (HIST.chart) { try { HIST.chart.resize(); } catch (_) {} }
+}, { passive: true });
 
 function renderGpaPage(){
   const host = $('#page-gpa');
   if(!host) return;
-  const s = (DATA && DATA.summary) || {};
-  const courses = (DATA && DATA.courses) || [];
-
-  if(!courses.length){
-    host.innerHTML = `<div class="emptystate">
-      <div class="es-ic">${icon('i-award','xxl')}</div>
-      <div class="es-tt">还没有成绩数据</div>
-      <div class="es-ds">${esc((DATA && DATA.message) || '正在读取课程……')}</div>
+  ++HIST.request;
+  histDispose();
+  const s = DATA?.summary || {};
+  const courses = DATA?.courses || [];
+  const letters = GradeView.letters;
+  const {stats} = GradeView.overview(DATA);
+  const rows = courses.map((c, index) => ({
+    c, key: String(c.class_id || c.url || `row-${index}`),
+    group: GradeView.group(c.overall_level),
+    taskGrades: letters ? GradeView.taskGrades(c.tasks) : null,
+    points: s.gpa_by_course?.[index] ?? null,
+  }));
+  const taskCounts = {a: 0, rated: 0};
+  if(letters){
+    for (const row of rows) {
+      taskCounts.a += row.taskGrades.a;
+      taskCounts.rated += row.taskGrades.rated;
+    }
+  }
+  let h = `<section class="grade-hero ${letters ? 'letters' : 'points'}">
+    <div class="grade-head">
+      <h2>${icon('i-award','sm')}${letters ? 'A 科目' : '参考 GPA'}</h2>
+      <button type="button" data-grade-choice aria-haspopup="dialog">
+        切换统计方式 ${icon('i-chevright','sm')}</button>
     </div>`;
+  if(!courses.length){
+    h += `<div class="grade-empty">暂无课程总评</div></section>`;
+    host.innerHTML = h;
     return;
   }
+  h += letters ? GradeView.letterHero(stats, taskCounts) : GradeView.gpaHero(s, courses.length);
+  if(DATA.status === 'partial' || DATA.status === 'unread'){
+    h += `<div class="grade-caption grade-warning">${DATA.status === 'partial'
+      ? '部分课程沿用上次的数据。' : '本次未能更新，显示上次的统计。'}</div>`;
+  }
+  h += '</section>';
+  if(!letters) h += gpaNote(s) + histCardHTML();
 
-  const off = s.gpa_official;          /* {value, scale, label} 或 null */
-  const est = s.gpa_estimated;         /* 数字或 null */
-  const wEst = s.gpa_estimated_weighted;  /* 加权参考（AP/IB/HL +1.0，Honors/SL +0.5） */
-  const lEst = s.gpa_estimated_linear;    /* 等比参考（÷100×4，仅供对照） */
-  const mp  = s.mean_percent;
-  const n   = s.gpa_estimated_count || 0;
-
-  /*  兜底：后端 summary 里没有 GPA（刚抓完还没算）时，
-     就**当场用课程行现算** —— 下面每行都有分数却显示「—」很奇怪。 */
-  const _pcts = courses.map(c => c.overall_percent).filter(p => p != null && !isNaN(p));
-  const useN  = n || _pcts.length;
-  const useMp = (mp != null) ? mp
-              : (_pcts.length ? _pcts.reduce((a,b)=>a+b,0)/_pcts.length : null);
-  const useEst = (est != null) ? est
-               : (_pcts.length
-                  ? Math.round(_pcts.reduce((a,p)=>a+estOf(p),0)/_pcts.length*100)/100
-                  : null);
-  const useLEst = (lEst != null) ? lEst
-               : (_pcts.length
-                  ? Math.round(_pcts.reduce((a,p)=>a+Math.min(Math.max(p/25,0),4),0)/_pcts.length*100)/100
-                  : null);
-
-  /* —— 主卡：优先展示官方值 —— */
-  const hasOff = !!(off && off.value != null);
-  const bigVal = hasOff ? Number(off.value).toFixed(2)
-                        : (useEst != null ? useEst.toFixed(2) : '—');
-  const scale  = hasOff ? (off.scale || '4.00') : '4.00';
-  const gc     = hasOff ? 'var(--green)'
-                        : (useEst != null ? pctColor(useMp) : 'var(--dim)');
-
-  let h = `<div class="ghero ${hasOff?'':'est'}" style="--gc:${gc}">
-    <div class="gtag ${hasOff?'off':'es'}">
-      ${hasOff ? '学校公布' : '本机估算'}</div>
-    <div class="glabel">${icon('i-award','sm inl')}
-      ${hasOff ? '学校 GPA' : 'GPA（估算）'}</div>
-    <div class="gbig">${esc(bigVal)}<small>/ ${esc(scale)}</small></div>
-    <div class="gsub">${hasOff
-      ? `来自学校页面：<b>${esc(off.label || 'Cumulative GPA')}</b>。`
-      : (useEst != null
-          ? `按 <b>${useN} 门</b>有总评的课程<b>等权平均</b>换算，不是学校公布的官方值。`
-          : '还没有任何一门课出总评，所以暂时算不出 GPA。')}</div>
-    <div class="gmini">
-      <div><b>${useMp!=null?useMp.toFixed(1)+'%':'—'}</b>平均分</div>
-      <div><b>${useN}</b>计入门数</div>
-      <div><b>${courses.length}</b>课程总数</div>
-      ${wEst!=null?`<div title="难度加分参考：课程名带 AP/IB/HL +1.0，Honors/SL +0.5；学校不一定这么算">
-        <b>${wEst.toFixed(2)}</b>加权参考</div>`:''}
-      ${useLEst!=null?`<div title="等比参考：每门 分数÷100×4 再平均。不是学校通行算法，中低分会偏高，仅供对照">
-        <b>${useLEst.toFixed(2)}</b>等比参考</div>`:''}
-    </div>
-  </div>`;
-
-  /* —— 课程列表（有总评的排前面）—— */
-  const sorted = [...courses].sort((a,b)=>{
-    const ap = a.overall_percent, bp = b.overall_percent;
-    if(ap == null && bp == null) return (a.name||'').localeCompare(b.name||'');
-    if(ap == null) return 1;
-    if(bp == null) return -1;
-    return bp - ap;
+  const order = ['A','B','C','D','other','missing'];
+  rows.sort((x,y) => {
+    const rank = letters ? order.indexOf(x.group) - order.indexOf(y.group) : 0;
+    return rank || (y.c.overall_percent ?? -1) - (x.c.overall_percent ?? -1)
+      || (x.c.name || '').localeCompare(y.c.name || '');
   });
+  if(!letters || !stats.counts[gradeFilter]) gradeFilter = 'all';
+  h += `<section class="sec grade-courses">
+    <div class="sechead"><span class="t">各科成绩</span>
+    <span class="cnt">${letters ? `${stats.rated} / ${stats.total} 门有字母等级`
+      : `${s.gpa_estimated_count || 0} / ${stats.total} 门参与换算`}</span></div>`;
+  if(letters) h += GradeView.filters(stats, gradeFilter);
+  h += '<div class="secinner">';
 
-  h += `<div class="sec"><div class="sechead">`;
-  h += `<span class="t">各科成绩</span>`;
-  h += `<span class="cnt">${n} / ${courses.length} 门有总评</span>`;
-  h += `<span class="flex"></span></div>`;
-  h += `<div class="secinner">`;
-
-  for(const c of sorted){
+  for(const {c, key, group, taskGrades, points} of rows){
     const p = c.overall_percent;
     const lv = c.overall_level || '';
-    const col = p != null ? pctColor(p) : lvlColor(lv);
-    const key = c.name || '';
-    const isOpen = !!gpaOpen[key];
-    const estV = estOf(p);
-
-    /* 明细：分类占比 + 最近几条成绩 */
-    const cats = (c.categories || []).filter(x => x.percent != null);
+    const col = lv ? lvlColor(lv) : (letters ? 'var(--muted)' : pctColor(p));
+    const isOpen = gpaOpen.has(key);
+    const cats = (c.categories || []).filter(x =>
+      x.name?.trim().toLowerCase() !== 'overall' && x.percent != null);
     const graded = (c.tasks || [])
-      .filter(t => t.graded && t.score && t.score !== 'N/A')
+      .filter(t => t.graded && !t.grade_unpublished && t.score && t.score !== 'N/A')
       .slice(0, 4);
-
-    h += `<div class="grow ${isOpen?'open':''}" data-grow="${esc(key)}"
-              style="--c:${col}" title="点击查看明细">
-      <div class="gname">${esc(c.name || '未命名课程')}
-        ${c.teacher ? `<i>${esc(c.teacher)}</i>` : ''}</div>
-      ${lv ? `<span class="glv" style="--c:${col}">${esc(lv)}</span>`
-           : `<span class="glv na">—</span>`}
-      ${p != null
-        ? `<span class="gpct" style="--c:${col}">${p.toFixed(1)}%</span>`
-        : `<span class="gno">—</span>`}
-      <span class="garw">▶</span>
-    </div>
-    <div class="gdetail ${isOpen?'open':''}" data-gdet="${esc(key)}">
+    const sub = letters
+      ? (taskGrades.rated ? `作业获 A · ${taskGrades.a}/${taskGrades.rated}` : '暂无作业等级')
+      : (points == null ? '未参与换算' : `换算 ${points.toFixed(2)}`);
+    h += `<div class="grade-course" data-grade-group="${group}"
+        ${gradeFilter !== 'all' && gradeFilter !== group ? 'hidden' : ''}>
+      <button type="button" class="grow ${isOpen?'open':''}" data-grow="${esc(key)}"
+          aria-expanded="${isOpen}" style="--c:${col}" title="${esc(c.name || '未命名课程')}">
+        <span class="gname">${esc(c.name || '未命名课程')}
+          <i>${sub}${c.teacher ? ` · ${esc(c.teacher)}` : ''}</i></span>
+        ${lv ? `<span class="glv">${esc(lv)}</span>`
+             : `<span class="glv na">—</span>`}
+        ${p != null
+          ? `<span class="gpct">${p.toFixed(1)}%</span>`
+          : `<span class="gno">—</span>`}
+        <span class="garw" aria-hidden="true">▶</span>
+      </button>
+      <div class="gdetail ${isOpen?'open':''}" data-gdet="${esc(key)}"
+           ${isOpen ? 'style="max-height:none"' : 'inert'}>
       <div class="gdin">`;
 
-    /* 估算 GPA 单科值 */
-    if(estV != null){
-      h += `<div class="gdtitle">${icon('i-award','sm inl')}单科估算</div>
-        <div style="font-size:11.3px;color:var(--muted);margin-bottom:11px">
-          按 ${p.toFixed(1)}% 换算约 <b style="color:var(--text)"
-          >${estV.toFixed(2)}</b> / 4.0
-          <span style="color:var(--dim)">（本机换算，非学校口径）</span>
-        </div>`;
+    if(letters && taskGrades.rated){
+      h += `<div class="grade-detail-summary">有字母等级的 ${taskGrades.rated} 项作业中，
+        <b>${taskGrades.a} 项获 A</b>（${GradeView.ratio(taskGrades.a,taskGrades.rated)}）</div>`;
+    }else if(!letters && points != null){
+      h += `<div class="grade-detail-summary">按总评 ${p != null ? `${p}%` : esc(lv)} 换算
+        <b>${points.toFixed(2)} / 4.00</b>，仅供参考。</div>`;
     }
 
     /* 分类占比 */
@@ -1193,7 +1139,7 @@ function renderGpaPage(){
         <div class="gbodyrow">
           <input class="gin" type="number" min="0" max="100" step="0.5"
             id="gtg-${esc(key)}" placeholder="想考到多少分？">
-          <button class="gbtn" data-gsim="${esc(key)}">算一下</button>
+          <button class="gbtn" data-gsim="${esc(key)}" data-sim-name="${esc(c.name)}">算一下</button>
         </div>
         <div class="gsim" id="gsim-${esc(key)}"></div>
       </div>`;
@@ -1223,50 +1169,54 @@ function renderGpaPage(){
         data-gopen="${esc(c.url || '')}">
       ${icon('i-external','sm')}在 ManageBac 中打开</button>`;
 
-    h += `</div></div>`;
+    h += `</div></div></div>`;
   }
-  h += `</div></div>`;
-
-  /* —— 底部诚实说明 + 换算表 —— */
-  h += gpaNote(hasOff);
-
+  h += '</div></section>';
   host.innerHTML = h;
   bindGpaPage();
-  /*  成绩走势卡（0.5.2）：插在最上面，数据异步补上 */
-  ensureHistCard();
-  loadHistory();
+  if(!letters){
+    bindHistory();
+    loadHistory();
+  }
 }
 
-/* 绑定 GPA 页的交互（展开 / 跳转） */
-/* GPA 说明 —— 默认收起，只留一行小字 + 一个问号。
-   「诚实声明」很重要（用户必须知道数字是不是官方的），
-   但不必一屏大字压着 —— 收进折叠，想看的点一下。 */
-function gpaNote(hasOff){
-  return `<div class="gnote">
-    <div class="gnote-head" data-gwhy="1">
-      <span class="gnote-q">?</span>
-      <span class="gnote-t">GPA 怎么来的</span>
-      <span class="gnote-arw">▶</span>
+/* 对照表、各科点数和总数共用后台的换算规则。 */
+function gpaNote(s){
+  const bands = (s.gpa_bands || []).filter(([lo]) => lo > 0);
+  const levels = s.gpa_letters || {};
+  return `<details class="gnote">
+    <summary class="gnote-head">
+      <span class="gnote-q">?</span><span class="gnote-t">查看 4.0 换算规则</span>
+      <span class="gnote-arw" aria-hidden="true">▶</span>
+    </summary>
+    <div class="gnote-body">
+      <p>优先按总评百分数逐门换算，再对计入的课程等权平均。未出总评的课不计入。</p>
+      ${bands.length ? `<div class="gscale">
+        ${bands.map(([lo,g]) => `<span><b>${lo}%+</b> → ${g.toFixed(1)}</span>`).join('')}
+        <span><b>&lt;${bands.at(-1)[0]}%</b> → 0</span>
+      </div>` : ''}
+      <p>只有字母总评时直接换算。${['A','B','C','D'].filter(k => levels[k] != null)
+        .map(k => `${k} = ${levels[k].toFixed(1)}`).join('，')}。</p>
+      ${s.gpa_estimated_weighted != null ? `<p>加权参考为 ${s.gpa_estimated_weighted.toFixed(2)} / 5.00，课程名含 AP、IB 或 HL 加 1.0，含 Honors 或 SL 加 0.5。主值不加权。</p>` : ''}
+      ${s.gpa_estimated_linear != null ? `<p>等比参考为 ${s.gpa_estimated_linear.toFixed(2)}，按百分数除以 25 后平均。</p>` : ''}
     </div>
-    <div class="gnote-body" data-gwhybody="1">
-      <p>
-        ${hasOff
-          ? '来自学校页面的正式标注，以学校成绩单为准。'
-          : '本机估算：每门课的总评按公开的未加权 4.0 标准表逐档换算，再等权平均。不是学校口径。'}
-      </p>
-      <p class="gnote-dim">未计入：学分、AP/IB 加权、重修、未出总评的课程。</p>
-      <div class="gscale">
-        ${GPA_BANDS.map(([lo,g]) =>
-          `<span><b>${lo}+</b> → ${g.toFixed(1)}</span>`).join('')}
-        <span><b>&lt;${GPA_BANDS[GPA_BANDS.length-1][0]}</b> → 0</span>
-      </div>
-    </div>
-  </div>`;
+  </details>`;
 }
 
 function bindGpaPage(){
   const host = $('#page-gpa');
   if(!host) return;
+
+  host.querySelectorAll('[data-grade-filter]').forEach(button=>{
+    button.addEventListener('click', ()=>{
+      gradeFilter = button.dataset.gradeFilter;
+      host.querySelectorAll('[data-grade-filter]').forEach(el=>
+        el.setAttribute('aria-pressed', String(el === button)));
+      host.querySelectorAll('[data-grade-group]').forEach(el=>{
+        el.hidden = gradeFilter !== 'all' && gradeFilter !== el.dataset.gradeGroup;
+      });
+    });
+  });
 
   host.querySelectorAll('[data-grow]').forEach(row=>{
     if(row.dataset.gbound) return;
@@ -1277,7 +1227,10 @@ function bindGpaPage(){
       const det = host.querySelector('[data-gdet="' + CSS.escape(key) + '"]');
       if(!det) return;
       const willOpen = !det.classList.contains('open');
-      gpaOpen[key] = willOpen;
+      if(willOpen) gpaOpen.add(key);
+      else gpaOpen.delete(key);
+      row.setAttribute('aria-expanded', String(willOpen));
+      det.inert = !willOpen;
       row.classList.toggle('open', willOpen);
       det.classList.toggle('open', willOpen);
 
@@ -1325,7 +1278,7 @@ function bindGpaPage(){
       }
       box.innerHTML = `<span class="gsim-w">算着呢……</span>`;
       try{
-        const r = await apiGoalSim(key, v);
+        const r = await apiGoalSim(b.dataset.simName, v);
         box.innerHTML = goalSimHTML(r);
       }catch(err){
         box.innerHTML = `<span class="gsim-w">算不了：${esc(String(err))}</span>`;
@@ -1338,30 +1291,8 @@ function bindGpaPage(){
     });
   });
 
-  /* 「GPA 怎么来的」折叠：跟课程明细同一套量高动画 */
-  const gh = host.querySelector('[data-gwhy]');
-  const gb = host.querySelector('[data-gwhybody]');
-  if(gh && gb && !gh.dataset.gwbound){
-    gh.dataset.gwbound = '1';
-    gh.addEventListener('click', e=>{
-      e.stopPropagation();
-      const willOpen = !gb.classList.contains('open');
-      gh.classList.toggle('open', willOpen);
-      gb.classList.toggle('open', willOpen);
-      if(willOpen){
-        gb.style.maxHeight = gb.scrollHeight + 'px';
-        setTimeout(()=>{ if(gb.classList.contains('open'))
-          gb.style.maxHeight = 'none'; }, 400);
-      }else{
-        gb.style.maxHeight = gb.scrollHeight + 'px';
-        void gb.offsetHeight;
-        gb.style.maxHeight = '';
-      }
-    });
-  }
 }
 
-/* 单门课程一行（含可展开的明细） */
 function renderStats(tasks){
   const t = tasks, s = DATA.summary||{};
   const todo = t.filter(x=>!isTaskComplete(x));
@@ -1369,30 +1300,11 @@ function renderStats(tasks){
   const week = todo.filter(x=>x.days_left!=null && x.days_left>=0 && x.days_left<=7).length;
   const mp = s.mean_percent;
 
-  /*  GPA 显示规则（借鉴 CampusDesk）：
-       官方公布的优先 → 显示「GPA」并标注来自网站
-       没有官方值 → 显示我们的估算，但**必须标明「估算」**
-       两个都没有 → 显示平均分 */
-  const off = s.gpa_official;          /* {value, scale, label} 或 null */
-  const est = s.gpa_estimated;         /* 数字或 null */
-  let gpaCell;
-  if(off && off.value != null){
-    gpaCell = {
-      n: Number(off.value).toFixed(2),
-      l: 'GPA',
-      c: 'var(--green)',
-      title: `网站公布的 ${off.label || 'GPA'}：${off.value} / ${off.scale}`
-    };
-  }else if(est != null){
-    gpaCell = {
-      n: est.toFixed(2),
-      l: 'GPA（估算）',
-      c: 'var(--blue)',
-      title: `${s.gpa_estimated_count||0} 门有分数的课程等权估算，`
-           + `非学校公布的官方值。把鼠标停在「平均分」上可看百分比。`
-    };
-  }else{
-    gpaCell = {n:'—', l:'GPA', c:'var(--dim)', title:'还没有出分的课程'};
+  const overview = GradeView.overview(DATA);
+  const bg = $('#badge-gpa');
+  if(bg && (bg.title !== overview.title || bg.textContent !== String(overview.badge))){
+    bg.textContent = overview.badge;
+    bg.title = overview.title;
   }
 
   const st = [
@@ -1401,20 +1313,23 @@ function renderStats(tasks){
     {n:week,     l:'7 天内',   c:'var(--orange)'},
     {n:t.length-todo.length, l:'已完成', c:'var(--green)'},
     {n:mp!=null?mp.toFixed(1)+'%':'—', l:'平均分', c:pctColor(mp),
-     title: mp!=null ? `${s.graded_count||0} 门有总评的课程平均` : ''},
-    gpaCell,
+     title: mp!=null ? `${s.graded_count||0} 门有总评百分数的课程平均` : ''},
+    {...overview.cell, tab: 2},
   ];
   /* ★ 同样要防重播：这段每秒执行，而 #stats .stat 上有入场动画。
      比对签名，内容没变就不碰 DOM。 */
-  const stSig = JSON.stringify(st.map(x => [x.n, x.l, x.c]));
+  const stSig = JSON.stringify(st);
   if(stSig === lastStatsSig) return;
   lastStatsSig = stSig;
 
-  $('#stats').innerHTML = st.map(x=>`
-    <div class="stat" style="--c:${x.c}" ${x.title?`title="${esc(x.title)}"`:''}>
-      <div class="n" style="color:${x.c}">${x.n}</div>
-      <div class="l">${x.l}</div>
-    </div>`).join('');
+  $('#stats').innerHTML = st.map(x=>{
+    const tag = x.tab === 2 ? 'button' : 'div';
+    return `<${tag} class="stat" style="--c:${x.c}" ${x.title?`title="${esc(x.title)}"`:''}>
+      <span class="n" style="color:${x.c}">${esc(x.n)}</span>
+      <span class="l">${esc(x.l)}</span>
+    </${tag}>`;
+  }).join('');
+  $('#stats button.stat')?.addEventListener('click', () => switchTab(2));
 }
 
 function isQuiz(t){
@@ -1436,6 +1351,10 @@ function hasManualCompletion(t){
 
 function isTaskComplete(t){
   return !!(t.completed || t.manual || hasOfficialCompletion(t));
+}
+
+function gradeNotApplicable(t){
+  return !t.graded && t.grade_unpublished && t.score === 'N/A';
 }
 
 /* ══════════ 任务卡片 ══════════
@@ -1500,6 +1419,7 @@ function taskCards(list, opts){
         ${t.kind?`<span class="tag">${esc(t.kind)}</span>`:''}
         ${t.graded&&t.score&&t.score!=='N/A'
           ? `<span class="tag grade">${esc(t.score)}</span>` :''}
+        ${gradeNotApplicable(t) ? '<span class="tag dim">成绩 N/A</span>' : ''}
         ${(!completed && t.pending)?'<span class="tag dim">未提交</span>':''}
       </div>
     </div>`;
@@ -1530,7 +1450,7 @@ function courseBlock(c, idx){
 
   /* 任务明细表 */
   const rows = (c.tasks||[]).map(t=>{
-    const g = t.score && t.score!=='N/A';
+    const g = t.graded && !t.grade_unpublished && t.score && t.score!=='N/A';
     let st, stc;
     if(t.submitted){ st='已提交'; stc='ok'; }
     else if(t.late){ st='迟交'; stc='due'; }
@@ -1543,7 +1463,7 @@ function courseBlock(c, idx){
       <td style="color:var(--dim);white-space:nowrap">${esc(t.due_date||'—')}</td>
       <td>${t.kind?`<span class="tag">${esc(t.kind)}</span>`:''}</td>
       <td class="sc" style="color:${g?(t.level?lvlColor(t.level):pctColor(t.percent)):'var(--dim)'}">
-        ${g?esc(t.score):'—'}
+        ${g ? esc(t.score) : gradeNotApplicable(t) ? 'N/A' : '—'}
       </td>
       <td><span class="tag ${stc}">${st}</span></td>
     </tr>`;
@@ -1564,7 +1484,7 @@ function courseBlock(c, idx){
     <text x="46" y="44" text-anchor="middle" fill="${lv?lvlColor(lv):'var(--dim)'}"
       font-size="22" font-weight="800">${lv?esc(lv):'—'}</text>
     <text x="46" y="60" text-anchor="middle" fill="#a89e8b" font-size="9">
-      ${pc!=null?pc.toFixed(2)+'%':'未出分'}</text>
+      ${pc!=null?pc.toFixed(2)+'%':lv?'仅等级':'未出分'}</text>
   </svg>`;
 
   return `<div class="course ${open?'open':''}" style="--c:${col}"
@@ -1575,8 +1495,8 @@ function courseBlock(c, idx){
       <span class="cmini">
         ${c.pending_count?`<span class="tag soon">${c.pending_count} 待交</span>`:''}
         ${c.late_count?`<span class="tag due">${c.late_count} 迟交</span>`:''}
-        ${lv?`<span class="tag grade" style="color:${lvlColor(lv)}">${esc(lv)}
-             ${pc!=null?'· '+pc.toFixed(1)+'%':''}</span>`
+        ${lv || pc!=null ? `<span class="tag grade" style="color:${lv?lvlColor(lv):pctColor(pc)}">
+             ${esc(lv)}${pc!=null?(lv?' · ':'')+pc.toFixed(1)+'%':''}</span>`
             :`<span class="tag dim">无成绩</span>`}
         <span class="tag dim">${(c.tasks||[]).length}</span>
       </span>
@@ -1957,56 +1877,60 @@ function loadCrashSettings(){
 }
 
 
-function loadBrowserSettings(){
+let browserQuery = 0;
+async function loadBrowserSettings(){
   const row = $('#setBrowserRow');
   if(!row) return;
-  apiBrowserGet().then(st=>{
-    if(!st || !st.ok){ row.hidden = true; return; }
-    const inst = st.installed || [];
-    row.hidden = false;
-    const current = st.browser || 'auto';
+  const request = ++browserQuery;
+  const st = await apiBrowserGet().catch(()=>null);
+  if(request !== browserQuery) return;
+  row.hidden = !st?.ok;
+  if(row.hidden) return;
+  const {http, https} = st.system || {};
+  const split = (http || https) && http !== https;
+  $('#setBrowserVal').textContent = https && !split
+    ? '跟随系统 · ' + https : '跟随系统默认浏览器';
+  $('#setBrowserDesc').textContent = (split ? 'HTTPS 使用 ' + (https || '系统默认应用') + '，HTTP 使用 ' + (http || '系统默认应用') + '。' : '')
+    + '原网页、资料和 Teams 网页版跟随系统设置，更改后下次打开即生效。';
 
-    const items = [{key:'auto', name:'自动'}]
-      .concat(inst.map(x=>({key:x.key, name:x.name})));
-    const pick = $('#setBrowserPick');
-    if(pick){
-      pick.innerHTML = items.map(it=>
-        '<button data-bk="' + esc(it.key) + '"' +
-        (it.key === current ? ' class="on"' : '') + '>' +
-        esc(it.name) + '</button>').join('');
-      pick.querySelectorAll('[data-bk]').forEach(btn=>{
-        btn.addEventListener('click', ()=>{
-          const k = btn.getAttribute('data-bk') || 'auto';
-          apiBrowserSet(k).then(r=>{
-            if(r && r.ok){
-              toast('已切换浏览器：' + (k === 'auto' ? '自动' : k));
-              loadBrowserSettings();
-            }else{
-              toast('保存失败：' + ((r && r.error) || '未知原因'), 'err');
-            }
-          }).catch(()=>toast('保存失败', 'err'));
-        });
-      });
-    }
-
-    const val = $('#setBrowserVal');
-    if(val){
-      if(current === 'auto'){
-        val.textContent = '自动' + (st.active ? '（当前 ' + st.active + '）' : '');
-      }else{
-        const hit = items.find(i=>i.key === current);
-        val.textContent = hit ? hit.name : current;
+  $('#setReaderVal').textContent = st.active || '内置窗口';
+  const items = [{key:'auto', name:'内置窗口'}, ...(st.installed || [])];
+  const legacy = items.find(item=>item.key === st.legacy);
+  let hint = '组件使用独立会话。切换后可能需要重新登录，不影响网页打开方式。';
+  if(st.managed) hint = '当前组件登录方式由环境变量指定。网页仍跟随系统。';
+  else if(st.unavailable) hint = '原登录环境不可用，已使用内置窗口。';
+  else if(legacy && st.browser === 'auto') hint += ' 如需沿用旧登录，可选 ' + legacy.name + '。';
+  $('#setReaderDesc').textContent = hint;
+  const pick = $('#setBrowserPick');
+  const current = st.browser || 'auto';
+  pick.replaceChildren(...items.map(item=>{
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.bk = item.key;
+    button.textContent = item.name;
+    button.setAttribute('aria-pressed', String(item.key === current));
+    button.classList.toggle('on', item.key === current);
+    button.disabled = !!st.managed;
+    button.addEventListener('click', async ()=>{
+      if(item.key === current && !st.unavailable) return;
+      for(const b of pick.children) b.disabled = true;
+      try{
+        const result = await apiBrowserSet(item.key);
+        if(!result?.ok) throw new Error(result?.error || '保存失败');
+        toast('组件登录已切换到' + item.name);
+      }catch(e){
+        toast(e.message || '保存失败', 'err');
+      }finally{
+        await loadBrowserSettings();
       }
-    }
-    const desc = $('#setBrowserDesc');
-    if(desc){
-      desc.textContent = st.active_path
-        ? ('当前使用：' + st.active + ' · ' + st.active_path)
-        : '没检测到可用的 Chromium 浏览器（Edge / Chrome / Brave / Chromium 装一个即可）';
-    }
-
-  }).catch(()=>{ row.hidden = true; });
+    });
+    return button;
+  }));
 }
+
+window.addEventListener('focus', ()=>{
+  if($('#setpanel')?.classList.contains('open')) void loadBrowserSettings();
+});
 
 
 function openSettings(){
@@ -2053,6 +1977,7 @@ function openSettings(){
   try{ loadCrashSettings(); }catch(e){}
 
   host.classList.add('open');
+  host.querySelector('.clbody').scrollTop = 0;
 }
 
 function closeSettings(){
@@ -2350,6 +2275,12 @@ function bindSettings(){
   if(bindSettings._done) return;
   bindSettings._done = true;
 
+  for(const button of document.querySelectorAll('.download-location')){
+    button.innerHTML = icon('i-folder') +
+      '<span>打开下载文件夹<small>桌面 / ManageBac 资料</small></span>' + icon('i-chevright','sm');
+    button.addEventListener('click', () => apiOpenFolder());
+  }
+
   /* 圆角：三档 */
   document.querySelectorAll('#setR span').forEach(el=>{
     if(el.dataset.sbound) return;
@@ -2458,7 +2389,7 @@ function bindSettings(){
    这里把消息和 PDF 文字集中到一处，方便查。
 
    ★ 交互
-     · 「打开 Teams」→ 弹出浏览器窗口，你登录（只需一次）
+     · 「组件登录」→ 在独立窗口登录 Teams
      · 「同步」     → 往回翻几屏，读消息，分类存在本机
      · 「取附件」   → 下载 EC 的 PDF 并提取文字
      · 搜索框       → 在 EC 文字里全文搜索，命中的词会高亮
@@ -2570,7 +2501,7 @@ function tmRender(){
       ? `<div class="tm-empty">没有匹配「${tmEsc(kw)}」的内容</div>`
       : `<div class="tm-empty">
            <span class="oi">${icon('i-teams','xxl')}</span>
-           还没有数据。<br>先点「打开 Teams」登录，再点「同步」。
+           还没有数据。<br>先点「组件登录」，再点「同步」。
          </div>`;
     return;
   }
@@ -2932,7 +2863,7 @@ function tmDirectory(teams, selectedTeam){
     <b>${loading ? '正在读取本地频道目录' : reading ? '正在读取 Teams 频道'
       : terms.length ? '找不到匹配的频道' : '暂未读到可用频道'}</b>
     ${loading || reading || terms.length ? '' : TM_AUTH_RETRY
-      ? '<div class="tm-empty-sub">从左栏打开 Teams 登录，返回后继续读取。</div>'
+      ? '<div class="tm-empty-sub">点左栏「登录」进入组件登录窗口，返回后继续读取。</div>'
       : '<div class="tm-empty-sub">可用「更新频道目录」重新读取。</div>'}
   </div>`}`;
 }
@@ -3475,7 +3406,8 @@ function tmRenderPage(){
       <span id="tmChatTip" role="tooltip">私聊暂不开发</span>
     </div>
     <div class="tmx-railsp"></div>
-    <button class="tmx-ico" id="tpgOpen" title="在浏览器里打开 Teams">${icon('i-external','sm')}<span>打开</span></button>
+    <button class="tmx-ico" id="tpgLogin" title="登录组件的独立 Teams 会话">${icon('i-key','sm')}<span>登录</span></button>
+    <button class="tmx-ico" id="tpgOpen" title="用系统默认浏览器打开 Teams">${icon('i-external','sm')}<span>网页版</span></button>
   </nav>`;
 
   let sideTeams = '<nav class="tmx-col tmx-teams" aria-label="团队与频道">';
@@ -3691,7 +3623,7 @@ function tmRenderPage(){
              <span class="oi">${icon('i-teams','xxl')}</span>
              <b>还没有 Teams 数据</b>
              <ol class="tm-steps">
-               <li>用「打开」进入 Teams，按网站提示登录</li>
+               <li>用左栏「登录」连接组件的 Teams 会话</li>
                <li>打开频道后会先归档此频道历史</li>
                <li>已有归档可直接查看，也可更新近期帖子</li>
              </ol>
@@ -3951,7 +3883,8 @@ function tmRenderPage(){
     tmSelectScope(TM_TEAM, '', 'posts');
     $('#tpgKw')?.focus();
   });
-  bind('tpgOpen', ()=> tmPageAction('open'));
+  bind('tpgOpen', openTeamsWebsite);
+  bind('tpgLogin', ()=> tmPageAction('login'));
   bind('tpgCatalog', ()=> tmRun({catalog:true}));
   bind('tpgFetch', ()=> tmRun());
   bind('tpgDeep', ()=> tmRun({deep:true, team:TM_CH ? TM_TEAM : '', channel:TM_CH}));
@@ -4008,7 +3941,7 @@ async function tmDownloadAction(event){
     try{
       const result = await window.pywebview.api.teams_open_attachment_site(notice.loginUrl);
       if(!result?.ok) throw Error(result?.error || '打开附件站点失败');
-      if(TM_DOWNLOAD_NOTICE === notice) tmDownloadNotice('已在组件浏览器打开附件站点，请登录后再次点击下载');
+      if(TM_DOWNLOAD_NOTICE === notice) tmDownloadNotice('已打开组件登录窗口，请登录后再次点击下载');
     }catch(e){
       if(TM_DOWNLOAD_NOTICE === notice) tmDownloadNotice(e.message, false, '', notice.loginUrl);
     }finally{
@@ -4076,7 +4009,7 @@ function tmUpdateControls(){
   if(!box) return;
   const job = TM_JOB;
   const busy = Boolean(job || tmPageAction._busy);
-  for(const id of ['tpgOpen','tpgCatalog','tpgFetch','tpgDeep','tpgSync','tpgDL']){
+  for(const id of ['tpgLogin','tpgCatalog','tpgFetch','tpgDeep','tpgSync','tpgDL']){
     const button = box.querySelector('#' + id);
     if(button) button.disabled = busy;
   }
@@ -4232,19 +4165,23 @@ function tmPageStatus(html, ok){
   }
 }
 
+function openTeamsWebsite(){
+  openURL('https://teams.cloud.microsoft/');
+}
+
 async function tmPageAction(what){
   if(TM_JOB || tmPageAction._busy) return;
   tmPageAction._busy = true;
   tmUpdateControls();
   try{
-    if(what === 'open'){
-      tmPageStatus('正在打开 Teams…', true);
+    if(what === 'login'){
+      tmPageStatus('正在打开组件登录窗口…', true);
       const result = await apiTeamsOpen();
-      if(!result?.ok) throw Error(result?.error || '无法打开 Teams 浏览器');
+      if(!result?.ok) throw Error(result?.error || '无法打开组件登录窗口');
       TM_AUTH_RESUME = TM_AUTH_RETRY;
       tmPageStatus(TM_AUTH_RESUME
-        ? '已打开 Teams。完成登录后返回此处，会继续读取。'
-        : '已打开 Teams。可在浏览器中查看频道或完成登录。', true);
+        ? '完成组件登录后返回此处，会继续读取。'
+        : '请在组件登录窗口完成登录，再回来更新频道。', true);
       return;
     }
     tmPageStatus('正在下载 EC 名单并读取 PDF…', true);
@@ -4295,16 +4232,17 @@ function bindTeams(){
     if(e.target && e.target.id === 'teampanel') closeTeams();
   });
 
-  /* 打开 Teams（浏览器窗口） */
+  $('#tmWeb')?.addEventListener('click', openTeamsWebsite);
+  /* 组件登录使用独立窗口。 */
   $('#tmOpen')?.addEventListener('click', async e=>{
     e.stopPropagation();
     const b = $('#tmOpen');
     b?.classList.add('busy');
-    tmSetStatus('正在打开 Teams 窗口……');
+    tmSetStatus('正在打开组件登录窗口…');
     try{
       const r = await apiTeamsOpen();
       tmSetStatus(r && r.ok
-        ? '窗口已打开，在里面登录 Teams，然后回来点「同步」'
+        ? '请在组件窗口登录 Teams，完成后返回并点「同步」'
         : '打开失败：' + ((r && r.error) || '未知原因'));
     }catch(err){
       tmSetStatus('打开失败：' + err);
@@ -5367,6 +5305,14 @@ function switchTab(i, animate){
   document.querySelectorAll('.tab').forEach(el=>{
     el.classList.toggle('active', +el.dataset.tab === i);
   });
+  if(i===2){
+    const tabs = $('#tabs'), selected = $('#tabs .active');
+    if(tabs && selected){
+      const left = selected.offsetLeft, right = left + selected.offsetWidth;
+      if(left < tabs.scrollLeft) tabs.scrollLeft = left;
+      else if(right > tabs.scrollLeft + tabs.clientWidth) tabs.scrollLeft = right - tabs.clientWidth;
+    }
+  }
   /*  顶部统计卡只在「课程成绩」页显示 ——
      GPA 页有自己更详细的一整页，不需要再顶一排小卡 */
   const stats = $('#stats');
@@ -5434,10 +5380,19 @@ function apiDownloadFile(url, filename, title, tid){
       .then(r=>r.json()).then(d=>{ showDownloadResult(d, filename); return d; });
   return Promise.resolve({ok:false});
 }
-function apiOpenFolder(path){
-  if(window.pywebview?.api?.open_folder)
-    return window.pywebview.api.open_folder(path);
-  if(isWebMode()) return fetch('/api/open_folder?path='+encodeURIComponent(path));
+async function apiOpenFolder(path = ''){
+  try{
+    if(window.pywebview?.api?.open_folder){
+      const result = await window.pywebview.api.open_folder(path);
+      if(result?.ok === false) toast(result.error || '无法打开下载文件夹', 'err');
+      return;
+    }
+    if(isWebMode()){
+      const response = await fetch('/api/open_folder?path=' + encodeURIComponent(path));
+      if(response.ok) return;
+    }
+  }catch(_){}
+  toast('无法打开下载文件夹，请在桌面查看「ManageBac 资料」。', 'err');
 }
 
 /* 窗口模式：Python 下载完成后回调这里 */
@@ -5473,11 +5428,20 @@ function toast(text, kind, folder){
     document.body.appendChild(el);
   }
   el.className = 'show ' + (kind||'');
-  el.innerHTML = `<span>${esc(text)}</span>`
-    + (folder ? `<button class="tbtn" id="toastOpen">打开文件夹</button>` : '');
   if(folder){
-    const b = document.getElementById('toastOpen');
-    if(b) b.onclick = e => { e.stopPropagation(); apiOpenFolder(folder); };
+    const parts = String(folder).split(/[\\/]/).filter(Boolean);
+    const root = parts.indexOf('ManageBac 资料');
+    const trail = root === -1 ? parts.slice(-1) : parts.slice(root);
+    const where = trail.length > 2 ? [trail[0], '…', trail.at(-1)] : trail;
+    el.innerHTML = `<span class="toast-saved"><span>${esc(text)}</span>
+      <small>${esc(where.join(' / '))}</small></span>
+      <button type="button" class="tbtn" id="toastOpen">打开文件夹</button>`;
+    el.querySelector('.toast-saved').title = text + '\n' + folder;
+    const b = el.querySelector('#toastOpen');
+    b.title = folder;
+    b.onclick = e => { e.stopPropagation(); apiOpenFolder(folder); };
+  }else{
+    el.innerHTML = `<span>${esc(text)}</span>`;
   }
   clearTimeout(toastTimer);
   toastTimer = setTimeout(()=>{ el.className = ''; }, 5200);
@@ -5645,14 +5609,14 @@ function refreshDigestDot(){
   }).catch(()=>{});
 }
 
-/* GPA 变化小胶囊 */
+/* 晚报平均分的变化量，以百分点计。 */
 function dgDelta(delta){
   if(delta == null) return '';
-  if(Math.abs(delta) < 0.05)
+  if(delta === 0)
     return `<span class="dg-delta flat">${icon('i-minus','sm')}持平</span>`;
   const up = delta > 0;
   return `<span class="dg-delta ${up?'up':'down'}">`
-    + `${icon('i-trend','sm')}${up?'+':''}${delta.toFixed(2)}%</span>`;
+    + `${icon('i-trend','sm')}${up?'+':''}${delta.toFixed(2)} 个百分点</span>`;
 }
 
 /* 一条晚报条目 */
@@ -5755,18 +5719,16 @@ function digestRender(d, curDate){
        既回不到最新也换不到别的日期。导航因此必须**独立存在**。 */
   h += dgNavHTML(d, curDate);
 
-  /* ── 总 GPA（简单平均） ── */
-  h += `<div class="dg-hero">
+  h += GradeView.digest(d) ?? `<div class="dg-hero grade-digest">
     <div>
       <div class="gv">${g.gpa!=null?g.gpa.toFixed(2):'—'}</div>
-      <div class="gl">总 GPA（简单平均）</div>
+      <div class="gl">GPA（参考）</div>
     </div>
-    <div style="flex:1" class="gs">
-      <div>${g.percent!=null
-        ? `<b style="font-size:14px">${esc(g.letter)}</b>
-           · ${g.percent.toFixed(2)}% · ${g.count} 门有分数`
-        : '还没有任何课程出分'}</div>
-      <div style="margin-top:5px">${dgDelta(d.gpa_delta)}</div>
+    <div class="gs">
+      <div>${g.count ? `${esc(g.count)} 门课程等权换算` : '暂无可换算的总评'}</div>
+      ${g.percent!=null ? `<div>平均分 ${g.percent.toFixed(2)}%
+        ${dgDelta(d.gpa_delta)}</div>` : ''}
+      ${d.partial ? '<div>部分课程沿用缓存</div>' : ''}
     </div>
   </div>`;
 
@@ -6490,6 +6452,9 @@ function render(){
     msg.insertBefore(tx, msg.firstChild);
   }
   if(tx.textContent !== mtext) tx.textContent = mtext;
+  const affected = DATA.status === 'partial' ? DATA.coverage?.courses_partial : null;
+  const hint = affected?.length ? affected.join('、') : '';
+  if(tx.title !== hint) tx.title = hint;
   if(msg.className !== mcls) msg.className = mcls;
 
   /*  ── 重试键：失败时才出现，成功自动隐藏 ──
@@ -6569,6 +6534,7 @@ function render(){
       scheduleDirty = false;
       lastEmptySig = eSig;
       $('#page-grade').innerHTML = emptyState();
+      if(curTab === 2) renderGpaPage();
       $('#page-sch').innerHTML = schedulePage();
       bindRelogin(document); bindSchRetry(document);
       bindOpenSetup(document);
@@ -6645,7 +6611,7 @@ function render(){
    *    主签名一变就重建，把用户正浏览的资料页打回去了）。
    */
   const gradeKey = t =>
-    [t.score, t.level, t.percent, t.graded ? 1 : 0, t.category,
+    [t.score, t.level, t.percent, t.graded ? 1 : 0, t.grade_unpublished ? 1 : 0, t.category,
      isTaskComplete(t) ? 1 : 0, t.submitted ? 1 : 0,
      hasManualCompletion(t) ? 1 : 0].join('~');
 
@@ -6674,6 +6640,8 @@ function render(){
         改了总评也必须重绘。 */
     courses.map(c => c.class_id + ':' + (c.overall_percent ?? '')
                     + '/' + (c.overall_level ?? '')).join(','),
+    // 课程明细和 A 比例读取每门课内的任务，缓存中的首页列表可能尚未同步。
+    courses.map(c => (c.tasks || []).map(t => t.graded && !t.grade_unpublished ? t.level || '' : '').join(',')),
     /*  分类成绩（Task Category Averages）—— GPA 页表格用 */
     courses.map(c => (c.categories||[])
               .map(x => (x.name||'') + ':' + (x.percent ?? '')
@@ -6695,6 +6663,7 @@ function render(){
   lastSig = sig;
   scheduleDirty = false;
 
+  lastEmptySig = '';
   /* ── 第 1 页：课程成绩（待办 / 测验 / 作业分类） ── */
   let h = '';
 
@@ -6777,7 +6746,7 @@ function render(){
   if(FSTATE.cid){
     if(filesSig !== lastFilesSig){
       lastFilesSig = filesSig;
-      $('#page-files').innerHTML = filesPage();
+      $('#files-content').innerHTML = filesPage();
       bindFiles();
     }
   }else{
@@ -6788,7 +6757,7 @@ function render(){
       FSTATE.cid = first;
       filesLoad('', false);
     }else{
-      $('#page-files').innerHTML = `<div class="fempty">
+      $('#files-content').innerHTML = `<div class="fempty">
         <div class="fi">${icon('i-folder')}</div><div class="ft">暂无课程资料</div>
         <div class="fd">还没有抓到课程。</div></div>`;
     }
@@ -6811,15 +6780,6 @@ function render(){
       bs.textContent = '—';
     }
   }
-  /*  GPA 页签：显示「有总评的课程数」。
-      0.5.1 之前忘了写这个徽章，一直是个破折号。 */
-  const bg = $('#badge-gpa');
-  if(bg){
-    const nGpa = courses.filter(c => c.overall_percent != null).length;
-    bg.textContent = nGpa || '—';
-    bg.title = nGpa ? `${nGpa} 门课有总评` : '还没有出总评的课程';
-  }
-
   /*  GPA 页是切进去时才渲染的；数据刷新后如果正停在这一页，
       重绘一次，免得看到上一轮的数字。 */
   if(curTab === 2) renderGpaPage();
@@ -6948,7 +6908,8 @@ function unmarkDone(url, btn){
 let FSTATE = {
   cid: '',            /* 当前课程 id */
   fid: '',            /* 当前文件夹 id，'' 表示根 */
-  fname: '',          /* 当前文件夹名（从点击处记下，用于面包屑兜底） */
+  trail: [],          /* 不含根目录，供显示和下载共用 */
+  request: 0,         /* 忽略切换目录前发出的旧请求 */
   data: null,         /* 最近一次拉取结果 */
   loading: false,
   err: '',
@@ -7001,20 +6962,35 @@ function fpicker(){
   return `<select class="fsel" id="fsel">${opts}</select>`;
 }
 
-/* ---- 面包屑 ----
-   注意：后端 breadcrumb 包含「根目录 + 各级文件夹链接」。
-   但最深的当前目录**有时不在链接里**（它是当前页，不是链接），
-   所以这里用 FSTATE.fname 兜底补上，保证用户总能看到自己在哪。 */
-function fcrumbs(d){
+/* 有些 Files 页面只给出上级链接，甚至不返回任何目录链接。
+   用点击过的路径补齐，单个下载、批量下载和面包屑始终使用同一份目录。 */
+function filesTrail(breadcrumb){
+  const {fid, trail} = FSTATE;
+  if(!fid) return [];
+  const remote = (breadcrumb || []).slice(1);
+  if(!remote.length) return trail;
+  const last = remote[remote.length - 1];
+  if(last.folderId !== fid){
+    const current = trail.at(-1);
+    if(!last.folderId && last.name === current?.name) remote.pop();
+    if(current) remote.push(current);
+  }
+  return remote;
+}
+
+function filesSubdir(){
+  return FSTATE.trail.map(x => x.name).filter(Boolean).join('/');
+}
+
+function fcrumbs(){
   const cur = FSTATE.cid || '';
   const cl = (DATA?.courses||[]).find(x=>x.class_id===cur);
-  const bc = (d?.breadcrumb) || [];
+  const bc = FSTATE.trail;
 
   let h = `<i data-fgo="" title="回到根目录${cl?.name?'（'+esc(cl.name)+'）':''}"`
         + `>${esc(cl?.name || '资料')}</i>`;
 
-  /* 子层级（跳过第 0 项，它就是课程本身） */
-  for(let i=1; i<bc.length; i++){
+  for(let i=0; i<bc.length; i++){
     const fid = bc[i].folderId || '';
     const isCur = (fid === FSTATE.fid);
     h += `<span class="fsep">/</span>`;
@@ -7023,29 +6999,12 @@ function fcrumbs(d){
       : `<i data-fgo="${esc(fid)}">${esc(bc[i].name)}</i>`;
   }
 
-  /* 兜底：面包屑里没有当前目录（后端没给），就用点击时记下的名字补上 */
-  const lastFid = bc.length ? (bc[bc.length-1].folderId || '') : '';
-  if(FSTATE.fid && FSTATE.fname && lastFid !== FSTATE.fid){
-    h += `<span class="fsep">/</span>`
-       + `<i class="fcur" title="当前目录">${esc(FSTATE.fname)}</i>`;
-  }
   return h;
 }
 
-/* ---- 上级目录 id（给「返回」按钮用） ----
-   优先级：面包屑里上一级 > 根目录('')；已在根目录则返回 null（不显示按钮） */
 function fParentId(){
-  if(!FSTATE.fid) return null;          /* 已在根目录 → 无上级 */
-  const bc = (FSTATE.data?.breadcrumb) || [];
-  for(let i=bc.length-1; i>=0; i--){
-    if((bc[i].folderId || '') === FSTATE.fid){
-      /* 找到当前目录 → 取它前面一个 */
-      return i >= 1 ? (bc[i-1].folderId || '') : '';
-    }
-  }
-  /* 面包屑里没有当前目录 → 上一级 = 面包屑最后一项 */
-  if(bc.length >= 2) return bc[bc.length-1].folderId || '';
-  return '';                            /* 兜底回根目录 */
+  if(!FSTATE.fid) return null;
+  return FSTATE.trail.at(-2)?.folderId || '';
 }
 
 /* ---- 单个文件行 ---- */
@@ -7122,7 +7081,7 @@ function filesPage(){
       ${canBack
         ? `<button class="fb fback" id="fback" title="返回上一级">${icon('i-back')}</button>`
         : ''}
-      <span class="fpath">${fcrumbs(d)}</span>
+      <span class="fpath">${fcrumbs()}</span>
       <button class="fb" id="fopenweb"
         title="在浏览器打开这个目录">${icon('i-external')}</button>
     </div>`;
@@ -7173,32 +7132,43 @@ function filesPage(){
 
 /* ---- 拉取（实时） ---- */
 function filesLoad(fid, force, fname){
-  FSTATE.fid = fid || '';
-  /* 记下文件夹名 —— 后端面包屑有时不含当前目录，靠它兜底显示 */
-  if(fname !== undefined) FSTATE.fname = fname || '';
-  else if(!FSTATE.fid) FSTATE.fname = '';
+  const request = ++FSTATE.request;
+  fid = fid || '';
+  if(!fid){
+    FSTATE.trail = [];
+  }else if(fid !== FSTATE.fid){
+    const idx = FSTATE.trail.findIndex(item => item.folderId === fid);
+    FSTATE.trail = idx >= 0 ? FSTATE.trail.slice(0, idx + 1)
+      : [...FSTATE.trail, {folderId:fid, name:fname || ''}];
+  }
+  if(fid !== FSTATE.fid) FSTATE.data = null;
+  FSTATE.fid = fid;
   FSTATE.loading = true;
   FSTATE.err = '';
-  const box = $('#page-files');
+  const box = $('#files-content');
   if(box) box.innerHTML = filesPage();
   bindFiles();
 
   apiListFiles(FSTATE.cid, FSTATE.fid, force).then(d=>{
+    if(request !== FSTATE.request) return;
     FSTATE.loading = false;
     if(!d || d.ok === false){
       FSTATE.err = (d && d.error) || '未登录或网络异常';
       FSTATE.data = null;
     }else{
+      FSTATE.trail = filesTrail(d.breadcrumb);
       FSTATE.data = d;
     }
-    const bx = $('#page-files');
+    const bx = $('#files-content');
     if(bx) bx.innerHTML = filesPage();
     bindFiles();
     filesBadge();
   }).catch(e=>{
+    if(request !== FSTATE.request) return;
     FSTATE.loading = false;
+    FSTATE.data = null;
     FSTATE.err = String(e);
-    const bx = $('#page-files');
+    const bx = $('#files-content');
     if(bx) bx.innerHTML = filesPage();
     bindFiles();
   });
@@ -7219,7 +7189,7 @@ function filesBadge(){
 
 /* ---- 事件绑定 ---- */
 function bindFiles(){
-  const box = $('#page-files');
+  const box = $('#files-content');
   if(!box) return;
 
   /* 课程切换 */
@@ -7227,7 +7197,6 @@ function bindFiles(){
   if(sel) sel.addEventListener('change', ()=>{
     FSTATE.cid = sel.value;
     FSTATE.data = null;
-    FSTATE.fname = '';
     filesLoad('', true, '');
   });
 
@@ -7284,8 +7253,7 @@ function bindFiles(){
     da.innerHTML = icon('i-refresh','sm') + '<em>正在下载……</em>';
     da.classList.add('spin');
     const c = (DATA?.courses||[]).find(x=>x.class_id===FSTATE.cid);
-    const d = FSTATE.data;
-    const crumb = (d?.breadcrumb||[]).slice(1).map(x=>x.name).join(' / ');
+    const crumb = filesSubdir();
     Promise.resolve(apiFilesDownloadAll(FSTATE.cid, FSTATE.fid, c?.name || '', crumb
     )).finally(()=>{
       delete da.dataset.busy;
@@ -7318,8 +7286,7 @@ function bindFiles(){
 
       /* 附带课程名与文件夹路径，后端据此决定保存位置 */
       const c = (DATA?.courses||[]).find(x=>x.class_id===FSTATE.cid);
-      const crumb = (FSTATE.data?.breadcrumb||[]).slice(1)
-                      .map(x=>x.name).join('/');
+      const crumb = filesSubdir();
       const payload = {...it, className: c?.name || '', subDir: crumb};
 
       Promise.resolve(apiFilesDownload(payload)).then(res=>{
@@ -7442,7 +7409,11 @@ function dpPreferListGrade(d, url){
     if(!t) return d;
     const g = (d && d.grade) || {};
 
-    /* 列表页说「有成绩」才覆盖 */
+    if(!d?.cached && g.unpublished) return d;
+    /* 正式列表已明确未评分或不适用，不能让旧详情缓存重新显示数字。 */
+    if(!t.graded && t.grade_unpublished && d?.cached){
+      return {...d, grade:{text: t.score || '尚未登记成绩'}, grade_from_list:true};
+    }
     const hasListGrade = t.graded && t.score != null && t.score !== ''
                          && t.score !== 'N/A';
     if(!hasListGrade) return d;
@@ -7456,15 +7427,18 @@ function dpPreferListGrade(d, url){
     /*  ★ 成绩以**列表页**为准：它是每 5 分钟刷新的新鲜数据，
         详情缓存里的那个可能是几小时前的（老师改分前）。
         这里必须让列表页赢 —— 写反了就等于没修。 */
+    const max = t.score_max ?? g.max;
     const merged = Object.assign({}, g, {
+      unpublished: false,
       score: listScore,
+      max,
       percent: (t.percent != null) ? t.percent
                : ((g.percent != null) ? g.percent
                   : (t.percent == null && listScore != null
                      ? listScore : null)),
       level: t.level || g.level || '',
       text: (t.level ? t.level + ' ' : '') + listScore
-            + (g.max != null ? ' / ' + g.max : ''),
+            + (max != null ? ' / ' + max : ''),
     });
     return Object.assign({}, d, { grade: merged, grade_from_list: true });
   }catch(e){
@@ -7586,7 +7560,7 @@ function dpRender(url, d){
   /* ── 成绩（若已被登记） ── */
   h += `<div class="dp-block"><div class="dp-label">
     ${icon('i-award','sm inl')}成绩</div>`;
-  const hasGrade = gtxt && !/not submitted|n\/a|待评/i.test(gtxt);
+  const hasGrade = !g.unpublished && gtxt && !/not submitted|n\/a|待评/i.test(gtxt);
   if(hasGrade){
     const lv = g.level || '';
     const sc = (g.score != null && g.max != null)
@@ -7982,6 +7956,7 @@ function closeSetup(){
   const el = $('#setup');
   if(el) el.classList.remove('open');
   document.body.classList.remove('setting-up');
+  maybeAutoTour();
 }
 
 /* 把后端已经存下的账号回填到对应页 —— 少打一遍字 */
@@ -8093,12 +8068,20 @@ async function bootSetup(){
         })();
       });
     }
+    if(!window.pywebview?.api?.setup_status){
+      // 慢启动时桥可能晚于超时才上线，保留一次真正的桌面初始化。
+      window.addEventListener('pywebviewready', bootSetup, {once:true});
+      await GradeView.restore({});
+      return;
+    }
     const s = await apiSetupStatus();
     if(s){
       /*  记住「有没有填过账号」——
          主界面的空状态要用它决定是「去填账号」还是「重新登录」 */
       HAS_CREDENTIALS = !s.need_setup;
+      await GradeView.restore(s);
       if(s.need_setup) openSetup();
+      else maybeAutoTour();
     }
   }catch(e){ /* 拿不到状态就不打扰用户，直接进主界面 */ }
 }
@@ -8476,7 +8459,6 @@ function bind(){
       const cid = btn.dataset.files.split('|')[0];
       FSTATE.cid = cid;
       FSTATE.fid = '';
-      FSTATE.fname = '';
       FSTATE.data = null;
       switchTab(3);
       filesLoad('', true, '');
@@ -8596,9 +8578,8 @@ document.addEventListener('DOMContentLoaded',()=>{
       （判定在 syncWinbtnsVisibility 里，桥到了会自己纠正。） */
   syncWinbtnsVisibility();
 
-  /*  首次运行：看有没有填过账号。
-     没填过 → 弹出引导页（盖住主界面）；
-     填过   → 什么都不做，直接进主界面。 */
+  /* 首次选择统计方式后再进入登录或教程。 */
+  GradeView.bind(gradeModeChanged);
   bindSetup();
   bootSetup();
   checkDbHealth();
@@ -8640,13 +8621,7 @@ async function checkDbHealth(){
   }catch(e){ /* 体检本身不该影响启动 */ }
 }
 
-/*  ★ 浏览器依赖体检（0.5.2 补）
-    为什么值得开机就问一次：Chromium 内核浏览器（跳转 + Teams + EC + 附件下载）
-    和 WebView2 运行时装（界面渲染）是**两个独立组件**。
-    「有 WebView2 没有浏览器」的机器上，界面照常打开、什么都不报错，
-    但上面那些功能会一起失灵 —— 用户只会觉得「这软件坏了」。
-    Edge / Chrome / Brave / Chromium 任意一个都行，缺了才报。
-    这里缺什么就明说，并且只提醒一次（免得每次启动都弹）。 */
+/* 内置登录和主界面共用桌面运行时，外部网页由系统自行处理。 */
 async function checkBrowserHealth(){
   try{
     if(!(window.pywebview?.api?.browser_health)) return;
@@ -8748,7 +8723,7 @@ function syncWinMenu(){
 
 /*  Esc 总入口 */
 document.addEventListener('keydown', e=>{
-  if(e.key !== 'Escape') return;
+  if(e.key !== 'Escape' || $('#gradeModeDialog')?.open) return;
 
   /*  ⓪ 教程开着 → 关掉教程。
       ★ 它排在最前面，因为它是 z-index 最高的那一层
@@ -9184,14 +9159,6 @@ document.addEventListener('DOMContentLoaded',()=>{
       （判定在 syncWinbtnsVisibility 里，桥到了会自己纠正。） */
   syncWinbtnsVisibility();
 
-  /*  首次运行：看有没有填过账号。
-     没填过 → 弹出引导页（盖住主界面）；
-     填过   → 什么都不做，直接进主界面。 */
-  bindSetup();
-  bootSetup();
-  checkDbHealth();
-  checkBrowserHealth();
-
   /* Tab 点击 */
   document.querySelectorAll('.tab').forEach(el=>{
     el.addEventListener('click', ()=> switchTab(+el.dataset.tab));
@@ -9521,24 +9488,14 @@ function renderMini(){
     const todo = tasks.filter(x => !isTaskComplete(x));
     const overdue = todo.filter(x =>
       x.days_left != null && x.days_left < 0).length;
-    const s = (DATA || {}).summary || {};
-
-    /*  GPA 口径必须和完整界面一致 ——
-        官方值优先，没有就用估算，都没有显示破折号。 */
-    let gpaN = '—', gpaC = 'var(--dim)';
-    const off = s.gpa_official;
-    if(off && off.value != null){
-      gpaN = Number(off.value).toFixed(2); gpaC = 'var(--green)';
-    }else if(s.gpa_estimated != null){
-      gpaN = Number(s.gpa_estimated).toFixed(2); gpaC = 'var(--blue)';
-    }
+    const grade = GradeView.overview(DATA).cell;
 
     const cells = [
       {n: todo.length, l: '待完成', c: overdue ? 'var(--blue)' : 'var(--blue)',
        tab: 0},
       {n: overdue, l: '已过期',
        c: overdue ? 'var(--red)' : 'var(--dim)', tab: 0},
-      {n: gpaN, l: 'GPA', c: gpaC, tab: 2},
+      {...grade, tab: 2},
     ];
 
     const csig = JSON.stringify(cells.map(x => [x.n, x.l, x.c]));
@@ -9925,10 +9882,12 @@ const LIGHT_VARS = {
 };
 
 const THEME_KEY = 'mb.theme';
+const OTHER_THEME_KEY = 'mb.theme.other';
 const BGI_KEY   = 'mb.bgimg';      /* 背景图（dataURL，存 localStorage） */
 const BGA_KEY   = 'mb.bgalpha';
 
-let THEME_NAME = localStorage.getItem(THEME_KEY) || 'warm';
+let THEME_NAME = localStorage.getItem(THEME_KEY);
+if(!Object.hasOwn(THEMES, THEME_NAME)) THEME_NAME = 'warm';
 let CUSTOM_BG = localStorage.getItem('mb.bg') || '';
 /*  自定义字色。空 = 没设过（跟着预设 / 自动挑） */
 let CUSTOM_TEXT = localStorage.getItem('mb.fg') || '';
@@ -9940,6 +9899,7 @@ let BG_IMG = '';
 function applyTheme(name){
   const t = THEMES[name] || THEMES.warm;
   const rt = document.documentElement;
+  TEXT_LOCK = null;
 
   /*  ① 先还原「对比色」那批 —— 深色切回亮色时要用 */
   const base = t.dark ? DARK_VARS : LIGHT_VARS;
@@ -10238,44 +10198,76 @@ function shrinkImage(file, cb){
 }
 
 /* ── 设置面板里的配色控件 ── */
-function renderThemeSwatches(){
-  const box = document.getElementById('setTheme');
-  if(!box) return;
-  const keys = Object.keys(THEMES);
-  box.innerHTML = keys.map(k=>{
-    const t = THEMES[k];
-    return `<div class="th${k === THEME_NAME ? ' on' : ''}" data-th="${k}"
-      title="${esc(t.name)}">
-      <i style="background:${t.bg}"></i>
-      <i style="background:${t.tint.replace(/,/g,' ')};clip-path:
-        polygon(0 66%,100% 66%,100% 100%,0 100%)"></i>
-    </div>`;
-  }).join('');
-  if(!box.dataset.bound){
-    box.dataset.bound = '1';
-    box.addEventListener('click', e=>{
-      const el = e.target.closest('.th');
-      if(!el) return;
-      e.stopPropagation();
-      THEME_NAME = el.dataset.th;
-      localStorage.setItem(THEME_KEY, THEME_NAME);
-      /*  换预设时把「自定义底色」清掉 ——
-          不然用户会看到「点了没变化」（自定义色盖住了预设）。 */
-      if(CUSTOM_BG){
-        CUSTOM_BG = '';
-        localStorage.removeItem('mb.bg');
-        const tx = document.getElementById('setBgTx');
-        if(tx) tx.textContent = '选一个自己喜欢的底色';
-      }
-      applyTheme(THEME_NAME);
-      renderThemeSwatches();
-      updateContrastHint();    /* 换预设后报新组合的对比度 */
-      const v = document.getElementById('setValTheme');
-      if(v) v.textContent = (THEMES[THEME_NAME] || {}).name || '';
-    });
+// 开关恢复上次的配色和自定义颜色。直接点色板则应用所点预设。
+function otherTheme(){
+  const dark = !!THEMES[THEME_NAME].dark;
+  try{
+    const prev = JSON.parse(localStorage.getItem(OTHER_THEME_KEY));
+    if(prev && Object.hasOwn(THEMES, prev.name) && !!THEMES[prev.name].dark !== dark){
+      const hex = v => typeof v === 'string' && /^#[\da-f]{6}$/i.test(v) ? v : '';
+      return {name:prev.name, bg:hex(prev.bg), fg:hex(prev.fg)};
+    }
+  }catch(_){}
+  return {name:dark ? 'warm' : 'dark', bg:'', fg:''};
+}
+
+function chooseTheme(next){
+  if(!Object.hasOwn(THEMES, next.name)) return;
+  const modeChanged = !!THEMES[next.name].dark !== !!THEMES[THEME_NAME].dark;
+  try{
+    if(modeChanged){
+      localStorage.setItem(OTHER_THEME_KEY, JSON.stringify({
+        name:THEME_NAME, bg:CUSTOM_BG, fg:CUSTOM_TEXT
+      }));
+    }
+    localStorage.setItem(THEME_KEY, next.name);
+  }catch(_){
+    toast('配色未保存，请检查本机存储空间。', 'err');
+    return;
   }
-  const v = document.getElementById('setValTheme');
-  if(v) v.textContent = (THEMES[THEME_NAME] || {}).name || '';
+  THEME_NAME = next.name;
+  CUSTOM_BG = next.bg || '';
+  CUSTOM_TEXT = next.fg ?? (modeChanged ? '' : CUSTOM_TEXT);
+  // 保留原有的本机设置格式。非空颜色由 applyTheme 调用颜色处理函数保存。
+  if(!CUSTOM_BG) localStorage.removeItem('mb.bg');
+  if(!CUSTOM_TEXT) localStorage.removeItem('mb.fg');
+  applyTheme(THEME_NAME);
+  syncThemeControls();
+}
+
+function syncThemeControls(){
+  const theme = THEMES[THEME_NAME];
+  const dark = !!theme.dark;
+  $('#setDarkMode').setAttribute('aria-checked', String(dark));
+  $('#setDarkStatus').textContent = dark ? '已开启' : '已关闭';
+  $('#setValTheme').textContent = theme.name;
+  for(const el of document.querySelectorAll('#setTheme [data-th]')){
+    el.setAttribute('aria-pressed', String(el.dataset.th === THEME_NAME));
+  }
+  const bg = CUSTOM_BG || theme.bg;
+  const fg = CUSTOM_TEXT || TEXT_LOCK?.text || (dark ? DARK_VARS : LIGHT_VARS)['--text'];
+  $('#setBg').value = bg;
+  $('#setBgSw').style.background = bg;
+  $('#setBgTx').textContent = CUSTOM_BG ? '当前 ' + bg.toUpperCase() : '选一个自己喜欢的底色';
+  $('#setFg').value = fg;
+  $('#setFgSw').style.background = fg;
+  $('#setTextTx').textContent = CUSTOM_TEXT ? '当前 ' + fg.toUpperCase()
+    : (CUSTOM_BG ? '已按底色自动选' : '跟着预设走');
+  updateContrastHint();
+}
+
+function bindThemePresets(){
+  $('#setDarkMode').addEventListener('click', () => chooseTheme(otherTheme()));
+  const box = $('#setTheme');
+  box.innerHTML = Object.entries(THEMES).map(([key,t]) =>
+    `<button type="button" class="th" data-th="${key}"
+      style="--swatch:${t.bg};--swatch-end:${t.bg2}">
+      ${esc(t.name)}<svg class="oi" aria-hidden="true"><use href="#i-check"/></svg>
+    </button>`).join('');
+  box.addEventListener('click', e => {
+    const item = e.target.closest('[data-th]');
+    if(item) chooseTheme({name:item.dataset.th});
+  });
 }
 
 /* ── 颜色存档 ──
@@ -10353,6 +10345,7 @@ function archMaybeSave(kind, hex){
 function bindThemeControls(){
   if(bindThemeControls._done) return;
   bindThemeControls._done = true;
+  bindThemePresets();
 
   /* 自定义底色 */
   const sw = document.getElementById('setBg');
@@ -10381,11 +10374,8 @@ function bindThemeControls(){
     e.stopPropagation();
     CUSTOM_BG = '';
     localStorage.removeItem('mb.bg');
-    const tx2 = document.getElementById('setBgTx');
-    if(tx2) tx2.textContent = '选一个自己喜欢的底色';
-    if(swBox) swBox.style.background = (THEMES[THEME_NAME]||{}).bg || '#f5f1e8';
     applyTheme(THEME_NAME);
-    updateContrastHint();      /* 跟回预设后，报预设组合的对比度 */
+    syncThemeControls();
     toast('已跟回预设配色', 'ok', '');
   });
 
@@ -10478,29 +10468,9 @@ function bindThemeControls(){
   renderArch('fg');
 }
 
-/* 开机时把配色装回去 */
-function bootTheme(){
-  renderThemeSwatches();
-  bindThemeControls();
-  applyTheme(THEME_NAME);
-  /*  背景图读出来要稍等一下（dataURL 可能几百 KB）*/
-  setTimeout(()=>{
-    try{
-      const img = localStorage.getItem(BGI_KEY);
-      if(img){
-        applyBgImage(img);
-        document.getElementById('setBgAlphaRow')?.classList.add('show');
-        const v = document.getElementById('setValBgi');
-        if(v) v.textContent = '已设置';
-      }
-    }catch(e){}
-  }, 60);
-}
-
-
 /* ══════════ 配色：启动 ══════════
    ★ 时机有讲究 —— app.js 在 index.html 里**位于设置面板之前**，
-     直接调 bootTheme() 时 #setTheme 还不存在，色板会渲染成空的。
+     此时 #setTheme 还不存在，需要等控件就绪再绑定。
      （踩过：页面上色板一个都没有，但手动调一次函数就出来了。）
 
      分两半：
@@ -10510,7 +10480,6 @@ function bootTheme(){
   /*  ① 变量立刻生效（此时 :root 一定在） */
   try{
     applyTheme(THEME_NAME);
-    renderThemeSwatches();      /* 面板不在就什么也不做 */
   }catch(e){}
 })();
 
@@ -10520,21 +10489,8 @@ function bootThemeLater(){
   if(!host) return;
   bootThemeLater._done = true;
   /*  首屏配色已经写过了，这里只补控件 + 背景图 */
-  renderThemeSwatches();
   bindThemeControls();
-  /*  字色控件同步一下当前值（可能是上次存的） */
-  const fgSw = document.getElementById('setFg');
-  const fgBox = document.getElementById('setFgSw');
-  const cur = TEXT_LOCK ? TEXT_LOCK.text
-            : getComputedStyle(document.documentElement)
-                .getPropertyValue('--text').trim();
-  if(fgSw && cur) fgSw.value = cur;
-  if(fgBox && cur) fgBox.style.background = cur;
-  const tx = document.getElementById('setTextTx');
-  if(tx){
-    tx.textContent = CUSTOM_TEXT ? ('当前 ' + CUSTOM_TEXT.toUpperCase())
-                   : (CUSTOM_BG ? '已按底色自动选' : '跟着预设走');
-  }
+  syncThemeControls();
   try{
     const img = localStorage.getItem(BGI_KEY);
     if(img){
@@ -10683,7 +10639,7 @@ const TOUR_STEPS = [
           <li><b>信封</b> —— 晚报（工作日晚 9 点后生成）</li>
           <li><b>钥匙</b> —— 重新登录</li>
           <li><b>Teams</b> —— 打开 Teams / EC 面板</li>
-          <li><b>齿轮</b> —— 设置（外观 / 操作）</li>
+          <li><b>齿轮</b> —— 设置（成绩统计 / 外观 / 操作）</li>
           <li><b>收起</b> —— 缩成小浮窗</li>
         </ul>`,
   },
@@ -10700,17 +10656,17 @@ const TOUR_STEPS = [
   {
     sel: '#tabs',
     t: '五个页签',
-    b: `<p>课程成绩 / 今日课表 / GPA / 资料 / Teams。</p>
-        <p>下载的文件会自动保存到桌面的<b>「学校资料」</b>。资料按课程归档，作业附件按任务归档，Teams 附件单独存放。</p>
+    b: `<p>课程成绩 / 今日课表 / A 统计或 GPA / 资料 / Teams。</p>
+        <p>下载自动保存到桌面的<b>「ManageBac 资料」</b>。资料按课程归档，作业附件按任务归档，Teams 附件单独存放。在「资料」页或「设置」里点「打开下载文件夹」即可查看。</p>
         <p class="dim">每个页签右边的小数字是「这个页有几件事」。<br>
         左右滑动、横向滚轮、方向键也能切页。</p>`,
   },
   {
     sel: '#stats',
     t: '六个关键数字',
-    b: `<p>待完成 / 已过期 / 7 天内 / 已完成 / 平均分 / GPA。</p>
-        <p class="dim">GPA 优先用学校公布的；没有就按你的分数
-        本机估算，并标明「估算」。</p>`,
+    b: `<p>待完成、已过期、7 天内、已完成、平均分和成绩统计。</p>
+        <p>点最后一张卡查看各科成绩。选择「A 统计」可以按学校给出的字母等级筛选课程。</p>
+        <p class="dim">「设置」里的「成绩统计方式」可随时切换。4.0 制换算仅供参考。</p>`,
   },
   {
     sel: '#page-grade .card, #page-grade .grid',
@@ -10873,7 +10829,7 @@ function trShow(i){
 
 function openTour(fromStart){
   const host = trEl('tour');
-  if(!host) return;
+  if(!host || $('#gradeModeDialog')?.open) return;
   /*  ★ 教程开着的时候先把其它浮层关掉 ——
       叠在一起会互相盖住，用户不知道在看哪个。 */
   try{
@@ -10947,23 +10903,20 @@ function bindTour(){
 }
 
 /*  ── 首次自动弹 ──
-    ★ 时机：**引导页关了之后**才弹。
-      两个浮层叠一起会互相盖住，用户也不知道先看哪个。
-      所以这里轮询等「引导页不在 / 已经填过账号」。
+    在完成成绩设置和账号引导后调用。
 
     ★ 判「要不要弹」要问两边（localStorage + 后端），
       只要有一边记得看过，就安静地不弹。 */
 function maybeAutoTour(){
-  if(tourSeen()) return;
+  if(tourSeen() || $('#tour')?.classList.contains('open')) return;
 
-  let tries = 0;
   const tick = ()=>{
-    tries++;
     const su = document.getElementById('setup');
     const suOpen = !!(su && su.classList.contains('open'));
-    /*  引导页还开着 → 等；等超过 60 秒也放弃（用户可能在慢慢填）*/
-    if(suOpen && tries < 120){ setTimeout(tick, 500); return; }
-    if(suOpen) return;
+    /* 登录收尾时会重新调用。 */
+    if(suOpen || $('#gradeModeDialog')?.open) return;
+
+    if(tourSeen() || $('#tour')?.classList.contains('open') || $('#setpanel')?.classList.contains('open')) return;
 
     /*  向后端确认一次「到底看过没有」。
         ★ 这里是异步的，所以「等」不能写在外层 ——
@@ -11013,8 +10966,6 @@ bindTour();
   }
   setTimeout(go, 800);
 })();
-maybeAutoTour();
-
 
 /* ══════════════ EC 名单关注 ══════════════
    用户原话：

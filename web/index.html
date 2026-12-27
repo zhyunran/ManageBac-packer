@@ -310,7 +310,7 @@
 <div id="bar">
   <div class="logo">MB</div>
   <div class="brand">ManageBac <small id="upd">—</small></div>
-  <div class="ver">v0.7.0</div>
+  <div class="ver">v0.7.1</div>
   <div class="flex"></div>
   <button class="ibtn" id="btnSearch" title="搜索作业与成绩">
     <svg class="oi"><use href="#i-search"/></svg></button>
@@ -327,7 +327,7 @@
     <i class="ecdot" id="ecdot"></i>
   </button>
   <button class="ibtn" id="btnHelp" title="帮助与反馈">?</button>
-  <button class="ibtn" id="btnSettings" title="外观设置">
+  <button class="ibtn" id="btnSettings" title="设置" aria-label="设置">
     <svg class="oi"><use href="#i-settings"/></svg>
   </button>
 
@@ -357,7 +357,7 @@
   <div class="tab" data-tab="1"><svg class="oi"><use href="#i-cal"/></svg
     ><span>今日课表</span><span class="badge" id="badge-sch">—</span></div>
   <div class="tab" data-tab="2"><svg class="oi"><use href="#i-award"/></svg
-    ><span>GPA</span><span class="badge" id="badge-gpa">—</span></div>
+    ><span id="gradeTabLabel">A 统计</span><span class="badge" id="badge-gpa">—</span></div>
   <div class="tab" data-tab="3"><svg class="oi"><use href="#i-folder"/></svg
     ><span>资料</span><span class="badge" id="badge-files">—</span></div>
   <div class="tab" data-tab="4"><svg class="oi"><use href="#i-teams"/></svg
@@ -388,7 +388,10 @@
     <div class="page" id="page-grade"></div>
     <div class="page" id="page-sch"></div>
     <div class="page" id="page-gpa"></div>
-    <div class="page" id="page-files"></div>
+    <div class="page" id="page-files">
+      <button type="button" class="download-location"></button>
+      <div id="files-content"></div>
+    </div>
     <div class="page" id="page-tm"></div>  </div>
 </div>
 
@@ -520,7 +523,7 @@
       </div>
 
       <div class="su-hint">
-        下载的文件会自动保存到桌面的<strong>「学校资料」</strong>，按「资料」「作业」「Teams 附件」存放。
+        下载的文件会自动保存到桌面的<strong>「ManageBac 资料」</strong>。课程资料按课程存放，作业和 Teams 附件各有独立文件夹。
       </div>
 
       <button class="su-btn" id="suGo3"></button>
@@ -629,7 +632,36 @@
   </div>
 </div>
 
+<dialog id="gradeModeDialog" aria-labelledby="gradeModeTitle" aria-describedby="gradeModeNote">
+  <form id="gradeModeForm">
+    <div class="grade-dialog-head">
+      <h2 id="gradeModeTitle">选择成绩统计方式</h2>
+      <button type="button" id="gradeModeCancel" aria-label="关闭，不保存">
+        <svg class="oi"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <p class="grade-dialog-sub">随时可以在设置中切换，原始成绩会保留。</p>
+    <div class="grade-options" role="radiogroup" aria-labelledby="gradeModeTitle">
+      <label class="grade-option">
+        <input type="radio" name="gradeMode" value="letters" checked>
+        <span class="grade-symbol" aria-hidden="true">A</span>
+        <span><strong>A 统计</strong><small>查看获 A 的科目数、占全部课程的比例和各科作业的 A 占比。</small></span>
+      </label>
+      <label class="grade-option">
+        <input type="radio" name="gradeMode" value="gpa">
+        <span class="grade-symbol" aria-hidden="true">4.0</span>
+        <span><strong>4.0 制换算</strong><small>逐科换算后等权平均，查看参考 GPA 和每日走势。</small></span>
+      </label>
+    </div>
+    <p class="grade-disclaimer"><svg class="oi" aria-hidden="true"><use href="#i-alert"/></svg>
+      <span id="gradeModeNote">我们学校不给4.0制GPA，仅供参考观看</span></p>
+    <p id="gradeModeError" role="alert" hidden></p>
+    <button type="submit" id="gradeModeConfirm">确认选择</button>
+  </form>
+</dialog>
+
 <script src="vendor/klinecharts.min.js"></script>
+<script src="grade_view.js"></script>
 <script src="app.js"></script>
 <!-- ══════════ 自编课表（添加网站没有的课） ══════════ -->
 <div class="clhost" id="clpanel">
@@ -690,11 +722,37 @@
 <div class="clhost" id="setpanel">
   <div class="clwrap">
     <div class="clh">
-      <span class="t">外观设置</span>
+      <span class="t">设置</span>
       <button class="clx" id="setClose" title="关闭" aria-label="关闭">
         <svg class="oi"><use href="#i-x"/></svg></button>
     </div>
     <div class="clbody">
+      <button id="setDarkMode" type="button" role="switch" aria-checked="false" aria-label="深色模式">
+        <span class="night-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="currentColor">
+            <path d="M10 2.8A9.4 9.4 0 1 0 21.2 14 8.3 8.3 0 0 1 10 2.8Z"/>
+            <path d="m17 2 .92 2.58L20.5 5.5l-2.58.92L17 9l-.92-2.58-2.58-.92 2.58-.92Z"/>
+            <circle cx="20.5" cy="10.5" r="1"/>
+          </svg>
+        </span>
+        <span>深色模式</span>
+        <span id="setDarkStatus" aria-hidden="true">已关闭</span>
+        <span class="sw" aria-hidden="true"></span>
+      </button>
+      <div class="setrow theme-row">
+        <div class="sethead">
+          <span id="setThemeLabel">配色</span>
+          <span class="setval" id="setValTheme"></span>
+        </div>
+        <div id="setTheme" role="group" aria-labelledby="setThemeLabel"></div>
+      </div>
+      <button class="grade-setting" type="button" data-grade-choice aria-haspopup="dialog">
+        <svg class="oi" aria-hidden="true"><use href="#i-award"/></svg>
+        <span>成绩统计方式</span>
+        <strong id="gradeModeStatus">A 统计</strong>
+        <svg class="oi" aria-hidden="true"><use href="#i-chevright"/></svg>
+      </button>
+      <button type="button" class="download-location"></button>
       <!-- 预览 -->
       <div class="setprev" id="setPreview">
         <div class="pv-t">预览</div>
@@ -749,12 +807,15 @@
       <!-- ══════════ 浏览器（只在桌面版显示）══════════ -->
       <div class="setrow" id="setBrowserRow">
         <div class="sethead">
-          <label>浏览器</label>
-          <span class="setval" id="setBrowserVal">自动</span>
+          <label>网页打开方式</label>
+          <span class="setval" id="setBrowserVal">跟随系统默认浏览器</span>
         </div>
-        <div class="themes" id="setBrowserPick"></div>
-        <div class="setdesc" id="setBrowserDesc">跳转、Teams、附件下载都靠它</div>
-        <div class="setdesc">组件浏览器使用独立的登录配置。首次使用请在组件打开的窗口登录。</div>
+        <div class="setdesc" id="setBrowserDesc">更改系统默认浏览器后，下次打开网页立即生效。</div>
+        <details id="setReaderOptions">
+          <summary>组件登录与同步 <span id="setReaderVal">内置窗口</span></summary>
+          <div class="setdesc" id="setReaderDesc">登录与同步使用独立会话。切换后可能需要重新登录。</div>
+          <div id="setBrowserPick" role="group" aria-label="组件登录与同步方式"></div>
+        </details>
       </div>
 
       <!-- ══════════ 诊断报告（只在桌面版显示）══════════
@@ -772,17 +833,6 @@
           <button id="setCrashMake">生成一份诊断报告</button>
           <button id="setCrashOpen">打开报告文件夹</button>
         </div>
-      </div>
-
-      <!-- ══════════ 配色 ══════════
-           两个层次：先挑预设（一键整套换），
-           再按需要调自定义底色 / 背景图（覆盖预设）。 -->
-      <div class="setrow">
-        <div class="sethead">
-          <label>配色</label>
-          <span class="setval" id="setValTheme"></span>
-        </div>
-        <div class="themes" id="setTheme"></div>
       </div>
 
       <div class="setrow">
@@ -1062,8 +1112,9 @@
       <div class="ec-details" id="ecDetails" hidden></div>
 
       <div class="tm-acts">
-        <button class="tm-btn" id="tmOpen" title="打开 Teams 登录">
-          <span>打开 Teams</span>
+        <button class="tm-btn" id="tmWeb" title="用系统默认浏览器打开 Teams">网页版</button>
+        <button class="tm-btn" id="tmOpen" title="登录组件的独立 Teams 会话">
+          <span>组件登录</span>
         </button>
         <button class="tm-btn primary" id="tmSync" title="读取当前页面的消息">
           <span>同步</span>

@@ -41,7 +41,8 @@ from bs4 import BeautifulSoup
 
 from . import config
 from . import store
-from .gpa import aggregate as gpa_aggregate
+from .assessment import is_placeholder, read_assessment
+from .gpa import LETTER_TO_GPA, PERCENT_BANDS, aggregate as gpa_aggregate
 from .models import CategoryAverage, Course, Task
 
 log = logging.getLogger(__name__)
@@ -57,7 +58,9 @@ WEEKDAYS = {"monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
 # "8:50 AM " / "12:05 PM " 之类的前缀（周历表格里会混进标题）
 TIME_PREFIX_RE = re.compile(r"^\s*\d{1,2}:\d{2}\s*(?:AM|PM)\s*", re.I)
 # "B (85.46%)" / "C (76.67%)"
-GRADE_PCT_RE = re.compile(r"^([A-F][+-]?)\s*\(\s*([\d.]+)\s*%\s*\)$")
+GRADE_PCT_RE = re.compile(r"^([A-F][+-]?)\s*\(\s*(\d+(?:\.\d+)?)\s*%\s*\)$", re.I)
+# 总评可只有字母，也可能没有括号。只接受完整的等级字段。
+GRADE_MARK_RE = re.compile(r"([A-F][+-]?)(?:\s+(\d+(?:\.\d+)?)\s*%)?", re.I)
 # "Quiz (20%)"
 CAT_WEIGHT_RE = re.compile(r"^(.*?)\s*\(\s*([\d.]+)\s*%\s*\)$")
 # "Tuesday at 3:40 PM"
@@ -605,12 +608,9 @@ class Scraper:
                 if cell is None:
                     cell = self._find_sibling_cell(card)
                 if cell is not None:
-                    score = self._cell_text(cell)
+                    score, no_grade = read_assessment(cell)
                     self._apply_grade(task, score)
-                    if from_task_list and not task.graded:
-                        task.grade_unpublished = any(label in score.casefold() for label in (
-                            "not assessed", "not graded", "ungraded", "待评分", "未评分",
-                        ))
+                    task.grade_unpublished = from_task_list and no_grade and not task.graded
 
             task.days_left = days_until(task.due_date)
             #  完成判定：已提交或老师已给分（用户明确要求）
@@ -632,24 +632,15 @@ class Scraper:
             try:
                 if "assessment-cell" in " ".join(nxt.get("class") or []):
                     return nxt
+                # 当前行缺分时，不能把下一张任务卡的成绩或 N/A 当成本行的。
+                if nxt.select_one('a[href*="/core_tasks/"]'):
+                    break
                 found = nxt.select_one(".assessment-cell")
                 if found is not None:
                     return found
             except Exception:
                 continue
         return None
-
-    @staticmethod
-    def _cell_text(cell) -> str:
-        """把成绩单元格的文本规范化。
-
-        实测形态：
-            "A 100 / 100 pts" / "D 65 / 100 pts" / "B 82 / 100 pts"
-            "Not Assessed Yet" / "N/A"
-        """
-        if cell is None:
-            return ""
-        return clean(cell.get_text(" "))
 
     @staticmethod
     def _apply_grade(task: Task, text: str) -> None:
@@ -666,15 +657,11 @@ class Scraper:
         if not text:
             return
         raw = clean(text)
-        low = raw.lower()
-
-        # ---- 未评分：明确不标记 graded ----
-        if any(k in low for k in ("not assessed", "not graded", "ungraded",
-                                  "not submitted", "n/a", "待评分", "未评分")):
+        if raw in ("-", "—", "–", ""):
+            return
+        if is_placeholder(raw):
             task.score = raw
             task.graded = False
-            return
-        if raw in ("-", "—", "–", ""):
             return
 
         task.score = raw
@@ -707,7 +694,7 @@ class Scraper:
         # ---- 形态 3：等级 (百分比) ----
         m3 = GRADE_PCT_RE.match(raw)
         if m3:
-            task.level = m3.group(1)
+            task.level = m3.group(1).upper()
             try:
                 task.percent = float(m3.group(2))
             except ValueError:
@@ -787,13 +774,11 @@ class Scraper:
             else:
                 cat.name = name_txt
 
-            mg = GRADE_PCT_RE.match(val_txt)
+            mg = GRADE_PCT_RE.fullmatch(val_txt) or GRADE_MARK_RE.fullmatch(val_txt)
             if mg:
-                cat.level = mg.group(1)
-                try:
+                cat.level = mg.group(1).upper()
+                if mg.group(2) is not None:
                     cat.percent = float(mg.group(2))
-                except ValueError:
-                    pass
                 cat.graded = True
             elif val_txt in ("-", "—", "") or val_txt.startswith("-"):
                 cat.graded = False
@@ -964,7 +949,7 @@ def summarize_courses(courses: list[Course],
     return {
         "course_count": len(courses),
         "graded_count": len(pcts),
-        "mean_percent": mean if mean is not None else agg["mean_percent"],
+        "mean_percent": mean,
         "levels": levels,
         #  两个字段分开，不混为一谈
         "gpa_official": official_gpa,            # 页面公布的（可能为 None）
@@ -972,4 +957,7 @@ def summarize_courses(courses: list[Course],
         "gpa_estimated_weighted": agg["gpa_weighted"],  # 加权参考值
         "gpa_estimated_linear": agg["gpa_linear"],      # 等比参考值（仅供对照）
         "gpa_estimated_count": agg["count"],
+        "gpa_by_course": agg["points_by_course"],
+        "gpa_bands": PERCENT_BANDS,
+        "gpa_letters": LETTER_TO_GPA,
     }

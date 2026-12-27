@@ -231,15 +231,15 @@ def main() -> int:
             FAILED.append("ISCC 未找到")
             print("  [X] 找不到 ISCC.exe，用 --iscc 指定")
         else:
-            #  先确认 installer.iss 依赖的文件都在（报告在上一级目录，靠手工放）
-            m = re.search(r'Source:\s*"(\.\.\\[^"]+)"', ISS.read_text(encoding="utf-8"))
+            #  确认安装脚本引用的发行说明已在仓库中
+            m = re.search(r'Source:\s*"(更新报告-[^"]+\.md)"', ISS.read_text(encoding="utf-8"))
             if m:
                 dep = (ROOT / m.group(1)).resolve()
                 print(f"  依赖报告 : {dep}")
                 print(f"  存在     : {dep.exists()}")
                 if not dep.exists():
                     FAILED.append("更新报告缺失")
-                    print("  [X] 报告不在位；installer.iss 约定它位于源码目录的上一级")
+                    print("  [X] 请检查 installer.iss 引用的更新报告")
             code, _ = run([iscc, str(ISS)], timeout=600)
             if code != 0:
                 FAILED.append("ISCC")

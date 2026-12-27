@@ -794,7 +794,7 @@ JS_READ = r"""
 #     内容才会挂进去。`Page.captureScreenshot` 能强制一次绘制。
 #
 #  ② 文件名和链接在一起，用**换行**分隔：
-#         "EC Roster 9.18.pdf\nhttps://beijing101-my.sharepoint.com/:b:/…"
+#         "EC Roster 9.18.pdf\nhttps://example-my.sharepoint.com/:b:/…"
 #     所以取 aria-label / title 整串，Python 侧再拆
 #     （见 `sp_download.link_from_label`）。
 #
@@ -1300,7 +1300,7 @@ def _ensure_teams_ready(page, say, allow_visible: bool = True, *,
     if state in {"sign-in", "reauth"} and not cancelled():
         if allow_visible and not allow_catalog:
             teams_reader.activate_page(page, deadline=min(expires, time.monotonic() + .8))
-        say("Teams 需要登录，请点左栏「打开」，登录后再更新")
+        say("Teams 需要登录，请点左栏「登录」，完成后再更新")
     log.info("Teams 会话检查耗时 %.2f 秒，状态=%s", time.monotonic() - started, state)
     return state
 
@@ -1499,7 +1499,7 @@ def _read_channel(page, channel_id, scroll_rounds, budget_sec, known, deep, *,
     if cancelled():
         return failed("已停止读取", retryable=False)
     if st.get("need_login"):
-        return failed("Teams 需要登录，请点左栏「打开」，登录后再更新",
+        return failed("Teams 需要登录，请点左栏「登录」，完成后再更新",
                       retryable=False, need_login=True)
     if opened is True and not st.get("selectedId"):
         return failed("Teams 未确认已选中该频道")
@@ -1719,7 +1719,7 @@ def _acquire_crawl_page(progress, deadline, *, allow_catalog=False):
         return page, None
     if state in {"sign-in", "reauth"}:
         return None, {"ok": False, "need_login": True,
-                      "reason": "Teams 需要登录，请点左栏「打开」，登录后再更新"}
+                      "reason": "Teams 需要登录，请点左栏「登录」，完成后再更新"}
     return None, {"ok": False, "retryable_connect": True,
                   "reason": "Teams 页面未在时限内就绪，本地归档仍可查看"}
 
@@ -1860,7 +1860,7 @@ def crawl_all(scroll_rounds: int = DEFAULT_SCROLL_ROUNDS,
             if not cancelled() and teams_reader.session_state(
                 page, deadline=time.monotonic() + .5
             ) == "reauth":
-                catalog.update(need_login=True, reason="Teams 要求重新登录。点左栏「打开」后，使用网页上的「登录」")
+                catalog.update(need_login=True, reason="Teams 需要重新登录，请点左栏「登录」并完成验证")
             return catalog
         if publish_catalog and not publish_catalog(catalog):
             return {"ok": False, "reason": "未能保存 Teams 缓存"}
@@ -1945,7 +1945,7 @@ def crawl_all(scroll_rounds: int = DEFAULT_SCROLL_ROUNDS,
     start("save", "正在保存 Teams 归档…", None)
     result = _finish(teams, incomplete, catalog_at, catalog_partial)
     if need_login:
-        result.update(need_login=True, reason="Teams 需要登录，请点左栏「打开」，登录后再更新")
+        result.update(need_login=True, reason="Teams 需要登录，请点左栏「登录」，完成后再更新")
     return result
 
 

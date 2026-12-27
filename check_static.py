@@ -1,6 +1,6 @@
 """界面静态检查（不联网、不起浏览器）。
 
-检查两件每次都靠人眼发现的事：
+检查图标、函数声明和成绩换算规则。
 
   ① 图标一致性 —— `icon('x')` 用的每个名字，`index.html` 里都得有
      对应的 `<symbol id="x">`。少了就是一块空白，界面上看不出来。
@@ -9,6 +9,8 @@
   ② 同名函数 —— 同一个文件里 `function foo(` 出现两次，后一个会
      悄悄盖掉前一个。项目里已经栽过两次（pipeline.auto_status 的
      KeyError、web 里 apiListFiles 的新旧两份），所以扫一遍。
+
+  ③ 4.0 换算表只维护一份，页面按后端返回的档位与逐科换算值显示。
 
 用法：
     python check_static.py
@@ -78,23 +80,23 @@ def main() -> int:
     chk(not dupes, "没有重复定义"
         + (f"（重复：{', '.join(dupes)}）" if dupes else ""))
 
-    # ── ③ 换算表一致（顺手查一把）──
-    print(f"\n  ── ③ GPA 换算表 ──")
-    m = re.search(r"const GPA_BANDS\s*=\s*\[(.*?)\];", js, re.S)
-    if m:
-        pairs = re.findall(r"\[(\d+),\s*([\d.]+)\]", m.group(1))
-        lows = [int(p[0]) for p in pairs]
-        py = (ROOT / "app" / "gpa.py").read_text(encoding="utf-8")
-        pyb = re.search(r"PERCENT_BANDS[^=]*=\s*\[(.*?)\]", py, re.S)
-        #  0 是两边的「兜底档」，不参与比对（前端用 return 0.0 表达）
-        py_lows = [int(x) for x in re.findall(r"\((\d+),", pyb.group(1))] \
-            if pyb else []
-        py_lows = [x for x in py_lows if x > 0]
-        js_lows = [x for x in lows if x > 0]
-        chk(js_lows == sorted(py_lows, reverse=True),
-            f"前端 GPA_BANDS {js_lows} 与后端 gpa.py {sorted(py_lows, reverse=True)} 一致")
-    else:
-        chk(False, "没找到 GPA_BANDS（换算表改过名字？）")
+    print("\n  ── ③ GPA 换算表 ──")
+    from app.gpa import LETTER_TO_GPA, PERCENT_BANDS, course_points
+
+    floors = [lo for lo, _ in PERCENT_BANDS]
+    chk(floors == sorted(set(floors), reverse=True) and floors[-1] == 0
+        and all(course_points(percent=lo) == points for lo, points in PERCENT_BANDS),
+        "百分制阈值严格递减，包含零分，逐档换算正确")
+    chk(all(course_points(level=k) == LETTER_TO_GPA[k] == v
+            for k, v in zip("ABCD", (4, 3, 2, 1))), "纯字母总评按 A 至 D 换算")
+    backend = (ROOT / "app" / "scraper.py").read_text(encoding="utf-8")
+    for name, source in (("gpa_bands", "PERCENT_BANDS"), ("gpa_letters", "LETTER_TO_GPA"),
+                         ("gpa_by_course", 'agg["points_by_course"]')):
+        chk(f'"{name}": {source}' in backend and f"s.{name}" in js, f"页面读取后端的 {name}")
+    chk("const GPA_BANDS" not in js, "前端没有另设换算表")
+    grade_file = ROOT / "web" / "grade_view.js"
+    chk(grade_file.is_file() and 0 <= html.find('src="grade_view.js"') < html.find('src="app.js"'),
+        "成绩视图脚本在主程序之前载入")
 
     print("\n" + "=" * 68)
     if bad:

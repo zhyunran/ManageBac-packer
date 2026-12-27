@@ -2,9 +2,9 @@
 
 现场
 ----
-缓存里 ELA（class 11511734）是唯一一门
+缓存里 ELA（class 12345）是唯一一门
     overall_level='' / overall_percent=None / categories=[]
-的课，而它的任务级分数是有的、实时 /units 也能解出 Overall B 82.31%。
+的课，而它的任务级分数是有的、实时 /units 也能解出 Overall B 84.25%。
 
 pipeline.py 的课程抓取里有一道门槛：
 
@@ -20,10 +20,10 @@ pipeline.py 的课程抓取里有一道门槛：
 也就是说：**/units 成功、成绩解出来了，只要 /core_tasks 失败，
 这些成绩就会被丢掉**，而失败只往 report["notes"] 里写一行，界面上看不到。
 
-本测试把 /core_tasks 打桩成失败、/units 用真实抓到的页面，
+本测试把 /core_tasks 打桩成失败、/units 用合成页面，
 直接观察 course.overall_percent 有没有被赋值。
 
-离线：不发任何网络请求（页面来自本地抓取结果）。
+离线：不发任何网络请求（页面使用合成样例）。
 """
 from __future__ import annotations
 
@@ -37,8 +37,8 @@ sys.path.insert(0, str(ROOT))
 PASS = 0
 FAIL = 0
 
-# ── 真实页面结构（2026-10-13 用组件自己的会话抓到，原样内嵌）──
-#    ELA（class 11511734）成绩册的「分类成绩」区块。
+# ── 合成成绩册页面──
+#    ELA（class 12345）成绩册的「分类成绩」区块。
 #    ★ 必须带 "Task Category Averages" 这个锚点 ——
 #      _parse_categories 靠这行文字定位 section，否则直接返回空。
 #    内嵌而不读外部文件，是为了这个用例在任何机器上都能复现。
@@ -51,11 +51,11 @@ UNITS_FIXTURE = """
     </div>
     <div class="list-item">
       <div class="cell"><strong>Overall</strong></div>
-      <div class="cell"><strong>B</strong> (82.31%)</div>
+      <div class="cell"><strong>B</strong> (84.25%)</div>
     </div>
     <div class="list-item">
       <div class="cell"><div class="label w-100 text-ellipsis">Formative Assessment (20%)</div></div>
-      <div class="cell"><strong>B</strong> (82.31%)</div>
+      <div class="cell"><strong>B</strong> (84.25%)</div>
     </div>
     <div class="list-item">
       <div class="cell"><div class="label w-100 text-ellipsis">Summative Assessment (35%)</div></div>
@@ -134,8 +134,8 @@ def main() -> int:
         sc.report = {"courses": [], "notes": []}
 
         probe = Course(name="English Language Arts I (Grade 10)",
-                       url="https://beijing101.managebac.cn/student/classes/11511734",
-                       class_id="11511734")
+                       url="https://example.managebac.cn/student/classes/12345",
+                       class_id="12345")
         sc.fetch_course_detail(probe)
 
         #  ↓↓↓ 照抄 pipeline.py 修正后的逻辑（任务与成绩册分开判断）↓↓↓

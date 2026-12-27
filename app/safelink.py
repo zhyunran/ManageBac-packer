@@ -114,8 +114,8 @@ def _sensitive_params(url: str) -> str:
         u = urlparse(url)
         groups = [u.query]
         frag = u.fragment or ""
-        if "?" in frag:
-            groups.append(frag.split("?", 1)[1])
+        if frag:
+            groups.append(frag.partition("?")[2] if "?" in frag else frag)
         for g in groups:
             for k in parse_qs(g, keep_blank_values=True).keys():
                 if _SENSITIVE_KEY_RE.search(k):
@@ -125,19 +125,42 @@ def _sensitive_params(url: str) -> str:
     return ""
 
 
-def check(url: str, *, allow_local: bool = True) -> tuple[bool, str]:
+# 帮助菜单只链接项目的这两页。运行时安装页由首次启动提示使用。
+_PRODUCT_PAGES = frozenset({
+    "https://github.com/zhyunran/ManageBac-packer/issues",
+    "https://github.com/zhyunran/ManageBac-packer/releases",
+    "https://go.microsoft.com/fwlink/p/?LinkId=2124703",
+})
+
+
+def _external_page(url: str, host: str) -> bool:
+    if url in _PRODUCT_PAGES:
+        return True
+    from . import teams
+    # 仅放行组件实际展示的 Teams 与云文件地址。仍应用附件的签名与域名检查。
+    if host in (*teams.TS_HOSTS, "onedrive.live.com", "1drv.ms") or host.endswith((
+            ".sharepoint.com", ".sharepoint.cn", ".sharepoint-df.com",
+            ".office.com", ".officeapps.live.com")):
+        return bool(teams.safe_url(url))
+    return False
+
+
+def check(url: str, *, allow_local: bool = True, external: bool = False) -> tuple[bool, str]:
     """校验一个链接能不能安全打开。
 
     Returns:
         (是否安全, 拒绝原因)
     """
-    if not url:
+    if not isinstance(url, str) or not url:
         return False, "空链接"
-
+    if url != url.strip() or re.search(r'[\x00-\x1f\x7f"\\]', url):
+        return False, "网页地址包含无效字符"
     try:
         u = urlparse(url)
-    except Exception as e:
-        return False, f"链接无法解析：{e}"
+        if not u.hostname or u.port == 0:
+            return False, "网页地址缺少有效站点"
+    except ValueError:
+        return False, "网页地址无法解析"
 
     # ① 协议
     scheme = (u.scheme or "").lower()
@@ -149,7 +172,7 @@ def check(url: str, *, allow_local: bool = True) -> tuple[bool, str]:
     if _is_local(host):
         if not allow_local:
             return False, "不允许本地地址"
-    elif not _host_ok(host):
+    elif not _host_ok(host) and not (external and _external_page(url, host)):
         return False, f"不在允许的站点范围内：{host}"
 
     # ③ 不能带账号密码（钓鱼常用手法）
@@ -201,7 +224,7 @@ def sanitize(url: str) -> str:
     """
     ok, why = check(url)
     if not ok:
-        log.info("已阻止不安全链接（%s）：%s", why, (url or "")[:120])
+        log.info("已阻止不安全链接（%s）", why)
         return ""
     return url
 

@@ -18,7 +18,7 @@ _PREPARE_SECONDS = 25
 _START = r"""
 async ({url, timeoutMs}) => {
   if (new URL(url).origin !== location.origin)
-    return {ok:false, error:'请先在浏览器里登录附件所在站点'};
+    return {ok:false, error:'请先在组件的登录窗口中登录附件站点'};
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -35,7 +35,7 @@ async ({url, timeoutMs}) => {
     return {ok:true, length:encoding === 'identity'
       ? Number(result.headers.get('content-length')) || 0 : 0};
   } catch (_) {
-    return {ok:false, error:'附件请求未完成，请检查登录状态或在浏览器打开附件'};
+    return {ok:false, error:'附件请求未完成，请检查组件登录状态，或打开原件查看'};
   } finally {
     clearTimeout(timer);
   }
@@ -120,7 +120,7 @@ def _sharepoint_auth_gate(page, url: str) -> dict | None:
         if state.get("host") not in _MICROSOFT_SIGN_IN:
             return None
         if state.get("prompt"):
-            return {"ok": False, "error": "请在组件浏览器中登录 SharePoint 后再次下载",
+            return {"ok": False, "error": "请在组件的登录窗口中登录 SharePoint 后再下载",
                     "login_url": site}
         time.sleep(.15)
     return None
@@ -171,7 +171,7 @@ def _read_from_preview(page, url: str, deadline: float) -> dict:
         host = state.get("host") or ""
         if sp_download.looks_like_login(host):
             return _sharepoint_auth_gate(page, url) or {
-                "ok": False, "error": "请先在浏览器里登录附件所在站点"}
+                "ok": False, "error": "请先在组件的登录窗口中登录附件站点"}
         href = teams.safe_url(state.get("href"))
         if (href and _file_host(href) and urlsplit(href).path not in ("", "/") and state.get("ready") and
             (href != url or time.monotonic() - started >= .45)):
@@ -223,7 +223,11 @@ def _write_download(page, result: dict, dest: Path, *, report_progress: bool = F
 
 
 def _connect_download_browser():
-    # The crawler owns a separate socket and its Teams tab. Reuse only the profile's port.
+    from . import browser, embedded_reader
+    if browser.use_embedded():
+        # 与 Teams 共享独立登录配置，另建临时页，绝不导航正在读取的频道。
+        return embedded_reader.Connection("teams")
+    # 兼容模式下也只复用组件自己的配置目录和端口。
     port = edge.read_devtools_port(config.BROWSER_PROFILE_DIR)
     if port:
         try:
@@ -242,7 +246,7 @@ def attachment_path(url: str, name: str) -> Path | None:
     original = Path(download.safe_name(name or download.guess_name(url), "附件"))
     digest = hashlib.sha256(url.encode()).hexdigest()[:12]
     stem = original.stem[:125].rstrip(" .")
-    return download.download_root() / "Teams 附件" / f"{stem} ({digest}){original.suffix[:16]}"
+    return download.teams_root() / f"{stem} ({digest}){original.suffix[:16]}"
 
 
 class AttachmentReader:
@@ -278,8 +282,10 @@ class AttachmentReader:
         try:
             if self._page is None:
                 self._browser = _connect_download_browser()
+                # 首次创建内置窗口可能需要初始化运行时。现成的兼容浏览器沿用短时限。
+                startup = _PREPARE_SECONDS if getattr(self._browser, "embedded", False) else 5
                 self._tab = self._browser.send("Target.createTarget", {"url": "about:blank", "background": True},
-                                               timeout=5)["targetId"]
+                                               timeout=startup)["targetId"]
                 self._page = cdp.Page(self._browser, self._browser.attach(self._tab), self._tab)
             page = self._page
             deadline = time.monotonic() + _PREPARE_SECONDS

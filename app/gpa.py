@@ -36,6 +36,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -282,10 +283,17 @@ def course_points(percent: float | None = None,
     """
     if percent is not None:
         try:
-            return percent_to_gpa(float(percent))
+            pct = float(percent)
+            if math.isfinite(pct) and pct >= 0:
+                return percent_to_gpa(pct)
         except (TypeError, ValueError):
             pass
     if level is not None and str(level).strip() != "":
+        # ManageBac 的 Overall 也可能只有一个字母。没有百分数时直接换算，
+        # 不把字母反推成一个具体分数，更不从单次作业猜总评。
+        key = str(level).strip().upper()
+        if key in LETTER_TO_GPA:
+            return LETTER_TO_GPA[key]
         lv = level if isinstance(level, int) else level_of(str(level))
         if lv in IB_TO_GPA:
             return IB_TO_GPA[lv]
@@ -351,7 +359,7 @@ def aggregate(courses: list[dict]) -> dict:
       percent (0-100) / level (IB 1-7 或文本) / letter ('A-')
       可选：credits（缺省 1.0 = 等权）、name（识别难度加分）
 
-    返回 {gpa, gpa_weighted, gpa_linear, count, credits, mean_percent}
+    points_by_course 与输入逐项对应，缺总评的课保留 None。
     —— count 是实际计入门数（三种量纲都认不出来的课不计入）。
       gpa_linear 是等比参考（分数÷100×4），非通行算法，仅供对照。
     """
@@ -359,12 +367,15 @@ def aggregate(courses: list[dict]) -> dict:
     pts_wd: list[tuple[float, float]] = []       # 加权
     lin: list[tuple[float, float]] = []          # 等比参考
     pcts: list[float] = []
+    points_by_course: list[float | None] = []
     credits_sum = 0.0
 
     for c in courses:
         if not isinstance(c, dict):
+            points_by_course.append(None)
             continue
         p = course_points(c.get("percent"), c.get("level"), c.get("letter") or "")
+        points_by_course.append(p)
         if p is None:
             continue
         cr = c.get("credits")
@@ -392,6 +403,7 @@ def aggregate(courses: list[dict]) -> dict:
                 pass
 
     return {
+        "points_by_course": points_by_course,
         "gpa": weighted_mean(pts_w),
         "gpa_weighted": weighted_mean(pts_wd),
         "gpa_linear": weighted_mean(lin),

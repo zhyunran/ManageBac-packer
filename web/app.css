@@ -235,6 +235,16 @@
     scrollbar-width:none;
   }
   #bar::-webkit-scrollbar{display:none}
+  #bar #live{white-space:nowrap;flex-shrink:0}
+  @media(max-width:490px){
+    #bar .ver{display:none}
+    #bar .winbtns{margin-left:2px;padding-left:4px}
+    #bar .wbtn{width:26px}
+  }
+  @media(max-width:410px){
+    #bar .brand{display:none}
+    #bar .flex{min-width:10px}
+  }
 
   /*  ★ 拖动修复（实测过）：后端开了 DRAG_REGION_DIRECT_TARGET_ONLY，
          只认「直接点在 #bar 自己身上」才算拖。
@@ -359,6 +369,10 @@
     width:3px;height:22px;border-radius:var(--pill);
     background:var(--c,var(--blue));transition:height .16s var(--ease)}
   .stat:hover::after{height:28px}
+  #stats .stat{text-align:left;min-width:0}
+  #stats .stat .n,#stats .stat .l{display:block}
+  #stats .stat .l{white-space:nowrap}
+  #stats button.stat{padding-right:6px}
   .stat .n{font-size:20px;font-weight:800;letter-spacing:-.4px;line-height:1.2;
     font-variant-numeric:tabular-nums;color:var(--c,var(--text))}
   .stat .l{font-size:10.5px;color:var(--muted);margin-top:2px;
@@ -897,94 +911,184 @@
     to{opacity:1;transform:translateY(0) scale(1)}
   }
 
-  /* ══════════════════════════════════════════════════════════════════
-     GPA 页（单开一页，方便查分）
+  /* 成绩统计方式。原生 dialog 负责焦点与底层页面隔离。 */
+  #gradeModeDialog{
+    margin:auto;width:min(438px,calc(100vw - 28px));max-width:none;
+    max-height:calc(100vh - 30px);overflow:auto;overscroll-behavior:contain;
+    color:var(--text);background:var(--card);border:1px solid var(--line);
+    border-radius:var(--r-lg);box-shadow:var(--sh-xl);
+  }
+  #gradeModeDialog[open]{animation:riseIn .21s var(--ease)}
+  #gradeModeDialog::backdrop{background:var(--scrim);backdrop-filter:blur(6px)}
+  #gradeModeForm{padding:clamp(16px,5vw,25px)}
+  .grade-dialog-head,.grade-head,.grade-setting{
+    display:flex;align-items:center;justify-content:space-between;gap:9px;
+  }
+  .grade-dialog-head h2{font-size:19px;line-height:1.4;letter-spacing:-.3px}
+  #gradeModeCancel{
+    display:grid;place-items:center;border:0;background:none;
+    width:29px;height:29px;border-radius:50%;cursor:pointer;color:var(--muted);
+  }
+  #gradeModeCancel:hover{background:var(--card2);color:var(--text)}
+  .grade-dialog-sub,.grade-option small,.grade-caption,
+  .grade-share,.grade-metric,.grade-detail-summary,.grade-legacy{
+    color:var(--muted);color:color-mix(in srgb,var(--text) 44%,var(--muted));
+    font-size:12px;line-height:1.6;
+  }
+  .grade-dialog-sub{margin:4px 0 18px}
+  .grade-options{display:grid;gap:10px}
+  .grade-option{
+    --accent:var(--green);position:relative;cursor:pointer;
+    display:grid;grid-template-columns:auto minmax(0,1fr) 16px;align-items:center;
+    gap:12px;padding:15px 14px;border:1.5px solid var(--line);
+    border-radius:var(--r);transition:border-color .16s,background .16s;
+  }
+  .grade-option:last-child{--accent:var(--blue)}
+  .grade-option input:focus-visible{outline:none}
+  .grade-option input{grid-area:1/3;width:16px;height:16px;accent-color:var(--accent);cursor:pointer}
+  .grade-option:has(input:checked){
+    border-color:var(--accent);background:color-mix(in srgb,var(--accent) 8%,var(--card));
+  }
+  .grade-option:hover{border-color:var(--accent)}
+  .grade-option:has(input:focus-visible){box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 35%,transparent)}
+  .grade-symbol{
+    display:grid;place-items:center;width:46px;aspect-ratio:1;border-radius:14px;
+    background:color-mix(in srgb,var(--accent) 14%,var(--card));
+    color:color-mix(in srgb,var(--accent) 65%,var(--text));
+    font-size:21px;letter-spacing:-.6px;font-weight:800;
+  }
+  .grade-option strong{display:block;font-size:14px;font-weight:750}
+  .grade-option small{display:block;font-size:11.8px;margin-top:3px}
+  .grade-disclaimer{
+    margin:15px 0;display:flex;align-items:flex-start;gap:7px;
+    font-size:12px;font-weight:600;color:var(--text);line-height:1.65;
+  }
+  .grade-disclaimer svg{flex-shrink:0;margin-top:2px;color:var(--orange)}
+  #gradeModeError{color:var(--red);font-size:12px;margin-bottom:10px}
+  #gradeModeConfirm{
+    width:100%;padding:11px 16px;border:none;border-radius:var(--pill);
+    background:#386fa7;color:white;font-size:13px;font-weight:700;cursor:pointer;
+    box-shadow:var(--sh-sm);
+  }
+  #gradeModeConfirm:hover{filter:brightness(1.08)}
+  #gradeModeConfirm:disabled{opacity:.6;cursor:wait}
+  .grade-setting{
+    width:100%;padding:13px 12px;margin-bottom:16px;font-size:12.5px;
+    border-radius:var(--r-sm);border:1px solid var(--line);background:var(--card);
+    text-align:left;color:var(--text);cursor:pointer;font-weight:650;
+  }
+  .grade-setting strong{margin-left:auto;font-size:11.8px}
+  .grade-setting svg{color:var(--blue)}
+  .grade-setting:hover{border-color:var(--blue)}
+  #setpanel .grade-setting{margin-bottom:8px}
+  .download-location{
+    width:100%;display:flex;align-items:center;gap:10px;
+    border-radius:var(--r-sm);border:1px solid var(--line);background:var(--card);
+    padding:11px 12px;margin-bottom:14px;cursor:pointer;text-align:left;
+    font:inherit;font-size:12.5px;font-weight:650;color:var(--text);
+  }
+  .download-location svg{flex:none;color:var(--blue);width:17px;height:17px}
+  .download-location span{
+    display:flex;flex:1;flex-wrap:wrap;align-items:center;
+    justify-content:space-between;gap:3px 10px;
+  }
+  .download-location small{font-size:11.5px;font-weight:500;color:var(--muted)}
+  .download-location:hover{border-color:var(--blue)}
+  .download-location:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 
-      设计参考 CampusDesk 的「成绩与 GPA」页，但**不照抄**：
-       借鉴的是它的**信息组织思路**：
-         · 顶部一个「大号数字」主视觉（GPA 是最重要的信息）
-         · 数字旁边直接写清「这个数是怎么来的」
-         · 下面才是明细表格
-         · 底下一定有「诚实说明」（是不是官方值、怎么换算的）
-
-        不照抄的地方：
-         · CampusDesk 用 Georgia 衬线体 + 墨绿配色（像成绩单）
-           我们保持自己的米白暖色 + 现有字体栈（一致性 > 模仿）
-         · 它是一整页平铺，我们是**可折叠分组**
-           （Windows 上窗口窄，一次别塞太多）
-         · 它用 <table>，我们用网格行
-           （窄窗口里表格容易横向溢出，行更稳）
-     ══════════════════════════════════════════════════════════════════ */
-
-  /* ── 顶部主卡：大号 GPA ── */
-  .ghero{
-    position:relative;overflow:hidden;
-    background:var(--glass);
-    -webkit-backdrop-filter:var(--glassBlur);
-    backdrop-filter:var(--glassBlur);
-    border:1px solid rgba(var(--lineRGB),.85);
-    border-radius:var(--r-lg);
-    padding:22px 22px 20px;
-    box-shadow:var(--sh-sm),var(--glassTop);
-    margin-bottom:var(--secGap);
-    animation:riseIn .4s var(--ease) both;
+  /* 总览及等级分布 */
+  .grade-hero{
+    --accent:var(--teal);margin-bottom:var(--secGap);
+    padding:clamp(15px,3.8vw,24px);border-radius:var(--r-lg);
+    background:var(--glass-3);
+    background-image:linear-gradient(112deg,color-mix(in srgb,var(--accent) 9%,transparent),transparent 60%);
+    border:1px solid rgba(var(--lineRGB),.9);box-shadow:var(--sh-sm),var(--glassTop);
+    backdrop-filter:var(--glassBlur);font-variant-numeric:tabular-nums;
   }
-  /* 背景装饰：一个柔和的大圆，暗示「积累」 */
-  .ghero::after{
-    content:"";position:absolute;right:-46px;top:-56px;
-    width:172px;height:172px;border-radius:50%;
-    background:radial-gradient(circle at 35% 35%,
-      rgba(74,127,181,.13),transparent 68%);
-    pointer-events:none;
+  .grade-hero.points{--accent:var(--blue)}
+  .grade-head h2{display:flex;align-items:center;gap:6px;font-size:15px;line-height:1.3}
+  .grade-head h2 .oi{color:var(--accent);width:18px;height:18px}
+  .grade-head button{
+    display:flex;align-items:center;gap:3px;cursor:pointer;
+    font-size:11.5px;font-weight:600;color:var(--text);
+    background:var(--glass-2);border:1px solid var(--line);border-radius:var(--pill);
+    padding:6px 9px 6px 12px;line-height:1.3;
   }
-  .ghero .glabel{
-    font-size:10px;font-weight:750;letter-spacing:.9px;
-    color:var(--dim);text-transform:uppercase;
-    display:flex;align-items:center;gap:6px;margin-bottom:9px;
+  .grade-head button:hover{border-color:var(--accent)}
+  .grade-empty{padding:24px 0 16px;color:var(--muted);font-size:12px;text-align:center}
+  .grade-a-grid{
+    display:grid;grid-template-columns:minmax(126px,1fr) 2fr;
+    align-items:center;gap:12px;margin:15px 0 8px;
   }
-  .ghero .gbig{
-    display:flex;align-items:baseline;gap:9px;
-    font-size:50px;font-weight:800;letter-spacing:-2.4px;
-    line-height:1;font-variant-numeric:tabular-nums;
-    color:var(--gc,var(--blue));
+  .grade-number{display:flex;align-items:baseline;gap:7px}
+  .grade-number strong{
+    color:var(--accent);color:color-mix(in srgb,var(--accent) 66%,var(--text));
+    font-size:clamp(38px,6vw,50px);line-height:1.1;font-weight:800;letter-spacing:-1.8px;
   }
-  .ghero .gbig small{
-    font-size:13px;font-weight:600;letter-spacing:0;
-    color:var(--dim);
+  .grade-number span{white-space:nowrap;font-size:14px;font-weight:650}
+  .grade-share{margin-top:4px}
+  .grade-share b{color:var(--text);font-size:16px}
+  .grade-secondary{display:grid;grid-template-columns:1fr 1fr}
+  .grade-metric{display:grid;align-content:center;gap:2px;
+    padding-left:clamp(12px,3.4vw,42px);border-left:1px solid var(--line)}
+  .grade-metric strong{color:var(--text);font-size:clamp(21px,3.4vw,28px);line-height:1.25}
+  .grade-metric small,.grade-caption{font-size:11.5px}
+  .grade-caption{margin-top:11px}
+  .grade-warning{color:var(--text);font-weight:600}
+  .grade-band{display:flex;gap:3px;overflow:hidden;border-radius:10px;height:9px;margin:17px 0 10px}
+  .grade-band-A{background:var(--teal)}
+  .grade-band-B{background:var(--blue)}
+  .grade-band-C{background:var(--yellow)}
+  .grade-band-D{background:var(--orange)}
+  .grade-band-other{background:var(--violet)}
+  .grade-band-missing{background:var(--line2)}
+  .grade-filters i{width:8px;height:8px;border-radius:50%}
+  .grade-filters [aria-pressed=true] i{outline:1px solid #fff}
+  .grade-detail-summary{margin:0 0 10px}
+  .grade-detail-summary b{color:var(--text)}
+  .grade-legacy{margin:0 0 12px;padding:12px 14px;border-radius:var(--r-sm);background:var(--card2)}
+  .dg-hero.grade-digest{flex-wrap:wrap}
+  .grade-digest .gs{flex:1 1 140px}
+  .grade-filters{display:flex;gap:7px;flex-wrap:wrap;margin:0 0 12px}
+  .grade-filters button{
+    border:1px solid var(--line);background:var(--glass);color:var(--text);
+    padding:6px 12px;border-radius:var(--pill);display:flex;align-items:center;
+    font-size:12px;font-weight:650;line-height:1.35;gap:7px;cursor:pointer;
   }
-  /* 估算值时，数字用「描边」而不是实心，视觉上降一级 */
-  .ghero.est .gbig{
-    color:var(--text);
-    -webkit-text-stroke:0;opacity:.9;
+  .grade-filters button b{font-size:11px;font-weight:600;opacity:.85}
+  .grade-filters button:hover:enabled{border-color:var(--teal)}
+  .grade-filters button:disabled{opacity:.55;cursor:default}
+  .grade-filters [aria-pressed="true"]{background:#286e60;color:#fff;border-color:#286e60}
+  #page-gpa .sechead{cursor:default;flex-wrap:wrap}
+  #page-gpa .sechead:hover{background:transparent}
+  .grade-course .grow{width:100%;text-align:left;color:var(--text)}
+  .grade-course .grow .gname i{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
+  .grade-course .grow .glv:not(.na){
+    color:color-mix(in srgb,var(--c) 40%,var(--text));
+    background:color-mix(in srgb,var(--c) 13%,var(--card));
+    box-shadow:none;
   }
-  .ghero .gsub{
-    font-size:11.3px;color:var(--muted);line-height:1.7;
-    margin-top:10px;max-width:330px;
+  .grade-course .grow .gpct{color:color-mix(in srgb,var(--c) 54%,var(--text))}
+  @media(max-width:475px){
+    .grade-a-grid{grid-template-columns:1fr;gap:14px;margin-top:9px}
+    .grade-lead{display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap}
+    .grade-secondary{padding-top:11px;border-top:1px solid var(--line)}
+    .grade-metric:first-child{border-left:0;padding-left:0}
+    .grade-filters{gap:5px}
+    .grade-filters button{padding:5px 9px;gap:5px}
   }
-  .ghero .gsub b{color:var(--text);font-weight:700}
-  /* 诚信标签：官方 / 估算 */
-  .ghero .gtag{
-    position:absolute;right:18px;top:18px;
-    font-size:9.8px;font-weight:700;letter-spacing:.3px;
-    padding:4px 10px;border-radius:var(--pill);
-  }
-  .ghero .gtag.off{
-    background:rgba(76,154,99,.14);color:#3d7d51;
-    border:1px solid rgba(76,154,99,.32);
-  }
-  .ghero .gtag.es{
-    background:rgba(201,154,46,.15);color:#8f6b1f;
-    border:1px solid rgba(201,154,46,.34);
-  }
-  /* 迷你指标行（平均分 / 计入门数 / 层级） */
-  .ghero .gmini{
-    display:flex;gap:var(--sp-5);margin-top:16px;
-    padding-top:14px;border-top:1px dashed var(--line);
-  }
-  .ghero .gmini div{font-size:10.2px;color:var(--dim);letter-spacing:.2px}
-  .ghero .gmini div b{
-    display:block;font-size:17px;font-weight:800;color:var(--text);
-    letter-spacing:-.5px;font-variant-numeric:tabular-nums;margin-bottom:1px;
+  @media(max-width:365px){
+    .grade-option{padding:12px;gap:9px;grid-template-columns:minmax(0,1fr) 16px}
+    .grade-option input{grid-area:1/2}
+    .grade-symbol{display:none}
+    .grade-hero{padding:13px}
+    .grade-head h2{font-size:13px}
+    .grade-metric span{font-size:11px}
+    .grade-share{font-size:11px}
+    .grade-share b{font-size:14px}
+    .grade-course .grow{gap:6px;padding:11px 10px 11px 13px}
+    .grade-course .grow .glv{padding:3px 7px}
+    .grade-course .grow .gpct,.grade-course .grow .gno{font-size:13px;min-width:44px}
   }
 
   /* ── 课程行：每门课一行 ── */
@@ -1184,15 +1288,10 @@
     font-size:8.5px;color:var(--dim);flex:0 0 auto;
     transition:transform .3s var(--spring);
   }
-  .gnote-head.open .gnote-arw{transform:rotate(90deg)}
-  /* 折叠体 */
-  .gnote-body{
-    max-height:0;overflow:hidden;opacity:0;
-    padding:0 14px;
-    transition:max-height .36s var(--ease),opacity .24s var(--fast),
-               padding .36s var(--ease);
-  }
-  .gnote-body.open{opacity:1;padding:0 14px 13px}
+  .gnote[open] .gnote-arw{transform:rotate(90deg)}
+  .gnote{margin:0 0 12px;color:var(--muted)}
+  .gnote-body{padding:0 14px 13px}
+  .gnote-body .gscale{margin-bottom:10px}
   .gnote-body p{margin-bottom:7px}
   .gnote-body p:last-of-type{margin-bottom:10px}
   .gnote-dim{color:var(--dim)}
@@ -1225,9 +1324,18 @@
                inset 0 1px 0 rgba(255,255,255,.14);
     transition:bottom .42s var(--spring),opacity .3s var(--fast),
                transform .42s var(--spring);
-    opacity:0;max-width:88vw;
+    opacity:0;width:max-content;max-width:min(88vw,580px);
   }
   #toast.show{bottom:18px;opacity:1}
+  #toast:not(.show){pointer-events:none}
+  #toast>span{min-width:0;overflow-wrap:anywhere}
+  #toast .toast-saved>span{
+    display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;
+  }
+  #toast .toast-saved small{
+    display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;
+    font-size:11px;opacity:.9;margin-top:2px;
+  }
   #toast.ok{background:#3f7a52}
   #toast.err{background:#a34a40}
   #toast .tbtn{
@@ -2601,6 +2709,18 @@
 
 /* 每个设置项 */
 .setrow{margin-bottom:18px}
+#setBrowserRow .sethead{flex-wrap:wrap;gap:4px 10px}
+#setBrowserRow .setval{color:var(--blue);font-weight:650;overflow-wrap:anywhere}
+#setReaderOptions{margin-top:8px;border:1px solid var(--line);border-radius:10px;padding:9px 11px}
+#setReaderOptions summary{font-size:11px;font-weight:600;cursor:pointer;color:var(--text)}
+#setReaderVal{float:right;font-weight:500;color:var(--dim)}
+#setReaderDesc{line-height:1.6;margin-top:8px}
+#setBrowserPick{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+#setBrowserPick button{font:inherit;font-size:11px;padding:5px 10px;color:var(--text);
+  cursor:pointer;background:transparent;border:1px solid var(--line);border-radius:12px}
+#setBrowserPick button:hover,#setBrowserPick button:focus-visible{border-color:var(--blue)}
+#setBrowserPick button.on{background:var(--blue);color:white;border-color:var(--blue)}
+#setBrowserPick button:disabled{opacity:.7;cursor:default}
 .setrow:last-of-type{margin-bottom:6px}
 .setrow .sethead{
   display:flex;align-items:center;justify-content:space-between;
@@ -2807,7 +2927,7 @@ html[data-dark="1"] .ecsig.g{color:#bda6de;background:rgba(139,107,181,.18)}
 .ecdet-n .oi{flex:0 0 auto;margin-top:1px;opacity:.7}
 
 /* 按钮组 */
-.tm-acts{display:flex;gap:7px;margin-bottom:13px}
+.tm-acts{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:13px}
 .tm-btn{
   flex:1;padding:9px 12px;border-radius:var(--pill);cursor:pointer;
   border:1px solid var(--line2);background:var(--card2);color:var(--muted);
@@ -3518,37 +3638,60 @@ body.compact #mini{overflow-y:auto;scrollbar-width:thin}
   display:grid;grid-template-columns:repeat(5,1fr);
   gap:var(--sp-2);
 }
-.th{
-  position:relative;
-  height:38px;border-radius:var(--r-xs);
-  border:1.5px solid var(--line);
-  cursor:pointer;overflow:hidden;
-  transition:border-color .15s var(--fast),transform .15s var(--spring),
-             box-shadow .15s var(--fast);
+/* 深色开关放在设置首屏，整行均可操作。其他 .themes 仍供浏览器和诊断按钮使用。 */
+#setDarkMode{
+  display:flex;align-items:center;gap:11px;width:100%;padding:12px 13px;
+  margin-bottom:15px;border-radius:var(--r);border:1px solid #d4d8eb;
+  color:#293350;font-size:14px;font-weight:750;text-align:left;cursor:pointer;
+  background:linear-gradient(115deg,#e5e9ff,#f2f4fc);box-shadow:var(--sh-xs);
+  transition:border-color .16s var(--ease),box-shadow .16s var(--ease);
 }
-.th:hover{transform:translateY(-2px);box-shadow:var(--sh-sm)}
-.th:active{transform:translateY(0) scale(.96)}
-/*  选中：描边加粗 + 一圈光晕，和别的选择器同一套语言 */
-.th.on{
-  border-color:var(--blue);
-  box-shadow:0 0 0 3px rgba(74,127,181,.2);
+#setDarkMode .night-icon{
+  display:grid;place-items:center;width:35px;height:35px;flex:none;
+  color:#fff6d9;background:linear-gradient(145deg,#606cbd,#38467c);
+  border-radius:12px;box-shadow:inset 0 1px 0 #ffffff38;
 }
-/*  每一格自己画出那个主题的样子：
-     上面 2/3 是底色，下面 1/3 是玻璃色（这样一眼看出对比） */
-.th i{
-  position:absolute;inset:0;
-  display:block;
+#setDarkMode svg{width:22px;height:22px}
+#setDarkStatus{font-size:11.5px;font-weight:550;margin-left:auto;color:#545e7e}
+#setDarkMode .sw{background:#838ca8}
+#setDarkMode[aria-checked="true"]{
+  color:#f7f8ff;background:linear-gradient(115deg,#353e63,#2e3347);border-color:#515d87;
 }
-.th i::after{
-  content:"";position:absolute;left:0;right:0;bottom:0;height:34%;
+#setDarkMode[aria-checked="true"] .night-icon{background:#4c5791}
+#setDarkMode[aria-checked="true"] #setDarkStatus{color:#d5dcff}
+#setDarkMode[aria-checked="true"] .sw{background:#7185ec}
+#setDarkMode[aria-checked="true"] .sw::after{transform:translateX(20px)}
+#setDarkMode:hover{border-color:#8392da;box-shadow:var(--sh-sm)}
+#setDarkMode:focus-visible,#setTheme .th:focus-visible{
+  outline:3px solid #6983cc;outline-offset:3px;
 }
-/*  选中的对勾 */
-.th.on::after{
-  content:"";position:absolute;right:3px;top:3px;
-  width:12px;height:12px;border-radius:50%;
-  background:var(--blue);
-  /*  用两个内阴影画一个白色对勾 —— 比塞 SVG 轻 */
-  box-shadow:inset 0 0 0 3px rgba(255,255,255,.92);
+#setThemeLabel{font-size:12px;font-weight:650;color:var(--text)}
+#setTheme{
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;
+}
+#setTheme .th{
+  position:relative;display:flex;align-items:center;justify-content:center;
+  height:37px;border-radius:var(--r-sm);border:1px solid var(--line);
+  font-size:12px;font-weight:650;cursor:pointer;line-height:1.2;
+  color:#393e4d;background:linear-gradient(120deg,var(--swatch),var(--swatch-end));
+  transition:transform .16s var(--ease),box-shadow .16s var(--ease);
+}
+#setTheme .th[data-th="dark"]{color:#f0f2fa;border-color:#484e5c}
+#setTheme .th:hover{transform:translateY(-1px);box-shadow:var(--sh-sm)}
+#setTheme .th:active{transform:scale(.98)}
+#setTheme .th[aria-pressed="true"]{
+  border-color:#6279bf;box-shadow:inset 0 0 0 1px #6279bf,0 0 0 2px #829aea26;
+}
+#setTheme .th .oi{
+  display:none;position:absolute;right:7px;width:14px;height:14px;
+  padding:2px;color:white;background:#536ab0;border-radius:50%;stroke-width:3;
+}
+#setTheme .th[aria-pressed="true"] .oi{display:block}
+@media(max-width:360px){
+  #setDarkMode{gap:8px;padding:11px 10px;font-size:13px}
+  #setDarkMode .night-icon{width:31px;height:31px}
+  #setTheme{gap:6px}
+  #setTheme .th .oi{right:4px;width:13px;height:13px}
 }
 
 /* ── 自定义背景色：一个圆形色块 + 隐藏的原生取色器 ── */
@@ -4098,7 +4241,17 @@ body.maxed .grid{
   max-width:none;
 }
 /*  统计卡在宽屏下排成一行更舒服 */
-body.maxed #stats{grid-template-columns:repeat(auto-fit,minmax(88px,1fr))}
+@media(max-width:660px){
+  #stats{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+  #stats .stat{padding:10px 6px 10px 15px}
+}
+@media(max-width:355px){
+  #stats .stat .n{font-size:17px}
+  #stats .stat .l{font-size:10px}
+}
+@media(min-width:850px){
+  .grade-courses .secinner{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:12px}
+}
 
 /* ══════════ 设置面板底部的「操作」区 ══════════
    标题栏原来有 11 个按钮，小窗口下要横向滚才放得下。
@@ -5003,6 +5156,10 @@ body.compact .histcv{height:170px}
 .tmx-disabled-nav:hover [role="tooltip"],
 .tmx-disabled-nav:focus-within [role="tooltip"]{visibility:visible}
 .tmx-railsp{flex:1}
+@media(max-height:490px){
+  .tmx-rail{gap:3px;overflow-y:auto}
+  .tmx-rail .tmx-ico{padding:4px 1px}
+}
 
 /* ── 团队 / 频道列 ── */
 .tmx-col{

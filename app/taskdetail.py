@@ -26,6 +26,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 from . import config, httpclient
+from .assessment import read_assessment
 
 log = logging.getLogger("taskdetail")
 
@@ -252,11 +253,14 @@ def parse_detail(html: str, url: str = "") -> dict:
         out["description"] = _clean(body)[:1500]
 
     # ---- 成绩 ----
-    cell = soup.select_one(".assessment-cell")
+    cell = soup.select_one(".core-task-show .assessment-cell") or soup.select_one(".assessment-cell")
     if cell:
-        g = _clean(cell.get_text(" "))
+        g, no_grade = read_assessment(cell)
         if g:
             out["grade"]["text"] = g
+            if no_grade:
+                out["grade"]["unpublished"] = True
+                return out
             m = re.search(r"([A-F])\s+([\d.]+)\s*/\s*([\d.]+)", g)
             if m:
                 out["grade"]["level"] = m.group(1)
@@ -266,13 +270,6 @@ def parse_detail(html: str, url: str = "") -> dict:
                     out["grade"]["percent"] = round(float(m.group(2)) / float(m.group(3)) * 100, 2)
                 except ZeroDivisionError:
                     pass
-    if not out["grade"] and card:
-        gc = card.select_one(".assessment-cell") or card.find_next_sibling(class_=lambda c: c and "assessment-cell" in " ".join(c))
-        if gc:
-            g = _clean(gc.get_text(" "))
-            if g:
-                out["grade"]["text"] = g
-
     return out
 
 

@@ -1,30 +1,4 @@
-"""Teams 页面读取 —— 用 CDP 在真实 Edge 里抓消息。
-
-【思路（参考 CampusDesk 的浏览器会话模式）】
-  1. 启动组件自带的 Edge（独立 profile，不影响日常浏览器）
-  2. 打开 teams.microsoft.com
-  3. 用户在里面正常登录（一次，之后会话保持）
-  4. 程序注入一段 JS，读页面里**已渲染**的消息
-  5. 把结果传回 Python，做分类与存储
-
-【为什么这样做，而不是调 Graph API】
-  · Graph 需要注册 Azure 应用 + 学校管理员批准 —— 普通学生做不到
-  · 浏览器会话模式用的是「用户自己已经登录的权限」，
-    读到的东西 = 他在网页上能看到的东西，不多不少
-  · 代价：Teams 是虚拟滚动，只能读到已渲染部分；
-    页面改版会失效。这两点都在界面上如实说明。
-
-【只看不点】
-  注入的 JS 只做 querySelector / innerText 读取，
-  不点击、不提交、不发送任何东西。
-
-★ 选择器说明
-  下面用的 data-tid 属性来自 Teams 的 Web 客户端。
-  它们**没有对本校账号验证过**（我没有你的账号），
-  所以：
-    · 识别不到时返回 ok=False，界面上给「手动粘贴」的退路
-    · 不做「猜一个最像的元素」这种操作
-"""
+"""在组件的独立会话中读取已渲染的 Teams 频道，默认使用内置窗口。"""
 from __future__ import annotations
 
 import json
@@ -494,31 +468,7 @@ def _scroll_up(rounds: int = 8, budget_sec: int = 90) -> dict:
 
 
 # ══════════════════════════════════════════════════════════════════
-#  浏览器连接
-#
-#  ★ 为什么不用 Playwright：
-#    Playwright 启动 Edge 时会自动加约 40 个开关，其中两个足以
-#    让 Teams 卡死：
-#      --disable-sync                 禁用数据同步
-#      --disable-background-networking 禁用后台网络
-#    Teams 是重度依赖后台同步的应用 —— 被禁掉之后会一直停在
-#    「我们正在为你设置内容...」，永远加载不出消息列表。
-#
-#    所以改成：直接用 app/edge.py 起一个**原生 Edge**
-#    （零自动化开关，和用户自己双击打开的完全一样），
-#    再通过 CDP 连上去读页面。
-#
-#  ★ 关于「不干扰用户自己的 Edge」：
-#    用的是独立 profile（data/browser-profile），
-#    Edge 原生支持多个实例用不同 user-data-dir 并存 ——
-#    你照常开自己的 Edge，两边互不影响。
-#
-#  ★ 关于登录：
-#    首次需要你在弹出的窗口里登录一次；登录态由 Edge 自己
-#    持久化在这个 profile 里，之后（包括开机预热）都不再需要。
-# ══════════════════════════════════════════════════════════════════
-
-#  进程内缓存 CDP 连接，避免每次读都重连（重连要几秒）
+#  兼容模式复用组件的调试连接。内置会话不经过调试端口。
 _CDP_CACHE: dict = {"cdp": None, "port": 0}
 _PAGE_TARGET: tuple[Path, cdp.Page] | None = None
 _BROWSER_TIMEOUT = 12.0
@@ -565,7 +515,7 @@ def _connect(force_new: bool = False, *, deadline: float | None = None):
         except Exception:
             log.debug("写入 Teams 网页版设置失败", exc_info=True)
 
-    edge.launch_edge(prof, headless=False, url=TEAMS_URL, debug_port=True, close_stale=False)
+    edge.launch_edge(prof, headless=True, url=TEAMS_URL, debug_port=True, close_stale=False)
     while _remaining(deadline):
         port = edge.read_devtools_port(prof)
         if port:
@@ -584,8 +534,11 @@ def _get_page(wait_ready_sec: float = _BROWSER_TIMEOUT, *, deadline: float | Non
     expires = time.monotonic() + wait_ready_sec
     if deadline is not None:
         expires = min(expires, deadline)
+    from . import browser, embedded_reader
     prof = config.BROWSER_PROFILE_DIR
     try:
+        if browser.use_embedded():
+            return embedded_reader.teams_page(TEAMS_URL, expires)
         client, _ = _connect(deadline=expires)
         try:
             targets = client.targets(timeout=_remaining(expires))
@@ -623,6 +576,8 @@ def _get_page(wait_ready_sec: float = _BROWSER_TIMEOUT, *, deadline: float | Non
 
 def browser_is_headless(page) -> bool:
     """浏览器运行在抓取模式时，激活标签不会产生可见窗口。"""
+    if getattr(getattr(page, "cdp", None), "embedded", False):
+        return not page.cdp.visible(page.tid)
     version = getattr(getattr(page, "cdp", None), "version", {})
     return any("headless" in str(version.get(key, "")).lower() for key in ("User-Agent", "Browser"))
 
@@ -641,17 +596,18 @@ def activate_page(page, *, deadline: float | None = None) -> bool:
 
 
 def open_teams(headless: bool = False) -> bool:
-    """打开组件浏览器中的可见 Teams，或激活已有 Teams 标签。"""
-    page = _get_page()
+    """显式登录时显示组件自己的会话，普通网页版入口走系统默认浏览器。"""
+    from . import browser, opener
+
+    if not headless and not browser.use_embedded():
+        return bool(opener.open_in_own_profile(TEAMS_URL).get("ok"))
+    page = _get_page(wait_ready_sec=_BROWSER_TIMEOUT if headless else 30)
     if page is None:
         return False
     if headless:
         return True
-    if browser_is_headless(page):
-        from . import opener
-
-        # 只有用户明确打开 Teams / EC 时才把共用的无头浏览器换成可见窗口。
-        return bool(opener.open_in_own_profile(TEAMS_URL).get("ok"))
+    if getattr(page.cdp, "embedded", False):
+        return page.cdp.show(page.tid)
     return activate_page(page)
 
 
@@ -664,8 +620,15 @@ _JS_SESSION_STATE = r"""
       + '#idDiv_SAOTCC_Description,#tilesHolder,.table[role="listbox"],'
       + 'input[type="password"],input[type="email"],input[autocomplete="one-time-code"],'
       + '#KmsiCheckboxField,#service_exception_message';
-    const controls = [...document.querySelectorAll(prompts)];
-    return controls.some(el => el.getClientRects().length > 0) ? 'sign-in' : 'auth-loading';
+    const controls = [...document.querySelectorAll(prompts + ',input[name="loginfmt"],input[autocomplete="username"],#otherTile')];
+    if(controls.some(el => el.getClientRects().length > 0)) return 'sign-in';
+    // Microsoft 的登录表单在后台可能只渲染标题，直到窗口显示才挂载输入框。
+    // 先给自动跳转留出时间，空白授权页和仅有隐藏表单的中转页仍按加载中处理。
+    const header = document.querySelector('form #loginHeader[role="heading"]');
+    const loaded = performance.getEntriesByType('navigation')[0]?.loadEventEnd;
+    if(document.readyState === 'complete' && loaded > 0 && performance.now()-loaded >= 1500 &&
+       header?.getClientRects().length && header.textContent.trim()) return 'sign-in';
+    return 'auth-loading';
   }
   if (location.pathname.includes('/launcher') ||
       document.getElementById('openTeamsClientInBrowser')) return 'launcher';

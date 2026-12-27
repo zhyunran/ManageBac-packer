@@ -38,7 +38,7 @@ class Task:
     score_num: float | None = None    # 得分，如 100
     score_max: float | None = None    # 满分，如 100
     graded: bool = False
-    grade_unpublished: bool = False   # 完整任务页的成绩栏明确写着未评分
+    grade_unpublished: bool = False   # 正式任务列表明确标为未评分或成绩不适用
 
     # ---- 内容 ----
     #  是否有附件（供界面决定「只给有附件的显示下载键」）

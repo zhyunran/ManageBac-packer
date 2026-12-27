@@ -5,7 +5,7 @@
 ;        不需要解压任何文件夹，不需要 Python。
 ;
 ;  编译：
-;    & "C:\Users\<你>\AppData\Local\Programs\Inno Setup 6\ISCC.exe" installer.iss
+;    & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
 ;
 ;  设计说明
 ;    · 装到 %LOCALAPPDATA%\ManageBac-packer（不需要管理员权限）
@@ -17,7 +17,7 @@
 ; ════════════════════════════════════════════════════════════════════
 
 #define MyAppName "ManageBac-packer"
-#define MyAppVersion "0.7.0"
+#define MyAppVersion "0.7.1"
 #define MyAppPublisher "zhyunran"
 #define MyAppURL "https://github.com/zhyunran/ManageBac-packer"
 #define MyAppExeName "ManageBac-packer.exe"
@@ -90,8 +90,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; \
 Source: "dist\ManageBac-packer.exe"; DestDir: "{app}"; \
     Flags: ignoreversion
 ;  说明文档（能帮用户看懂这是干什么的）
-;   更新报告在「源码」的上一级目录，文件名带版本号 —— 发新版时记得同步改这里
-Source: "..\更新报告-0.6.0.md"; DestDir: "{app}"; \
+Source: "更新报告-0.7.1.md"; DestDir: "{app}"; \
     DestName: "更新报告.md"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion

@@ -1,19 +1,7 @@
-"""纯 CDP 客户端 —— 不使用 Playwright，避免注入任何自动化特征。
+"""供组件读取页面的统一接口。
 
-【背景：为什么必须这样做】
-    Playwright 启动的浏览器带 ``--enable-automation`` 等开关，导致：
-        navigator.webdriver == true
-        User-Agent 含 "HeadlessChrome"
-    ManageBac / Faria 的风控据此判定为机器人，表现为
-    **「密码明明正确，却提示登录失败」**。
-
-【本模块的两条铁律】
-    1. 启动：用 ``subprocess`` 启动真实的 msedge.exe，
-       只加数据目录与调试端口参数，没有任何自动化开关。
-    2. 通信：用原生 CDP（``Page.navigate`` / ``Runtime.evaluate``）读写页面，
-       不注入脚本、不设置 automation override。
-
-因此在网站看来，这个浏览器就是一台普通电脑上的普通 Edge。
+内置登录窗口通过控件调用页面方法。兼容模式可用独立浏览器的本地连接。
+网页跳转使用 system_browser，与此模块的进程和会话无关。
 """
 from __future__ import annotations
 
@@ -34,21 +22,16 @@ from . import config, proc
 log = logging.getLogger(__name__)
 
 
-# ============================ Edge 进程 ============================
+# ============================ 兼容模式 ============================
 
 def find_edge() -> Path | None:
-    """定位可用的 Chromium 浏览器。
-
-    ★ 名字保留是为了不惊动一堆调用点，但**不再只认 Edge**：
-      默认浏览器（Chrome/Edge/Brave/Chromium 任一）都可以。
-      见 app/browser.py 与 config.BROWSER。
-    """
+    """旧接口名。用于定位兼容模式选择的浏览器。"""
     from . import browser as _browser
     return _browser.find()
 
 
 def read_devtools_port(profile_dir: Path) -> int | None:
-    """Edge 启动后会把实际调试端口写入 DevToolsActivePort 文件。"""
+    """兼容浏览器启动后会把实际调试端口写入 DevToolsActivePort 文件。"""
     f = profile_dir / "DevToolsActivePort"
     if not f.exists():
         return None
@@ -73,22 +56,10 @@ def launch(profile_dir: Path,
     headless: bool = False,
     url: str | None = None,
 ) -> subprocess.Popen:
-    """启动一个**真实**的 Edge 进程（指纹与手动打开一致）。
-
-    关键参数说明：
-        --user-data-dir=<独立目录>
-            与日常 Edge 隔离，因此不需要关闭你正在用的 Edge。
-        --remote-debugging-port=0
-            让程序能读取页面内容（随机端口，避免冲突）。
-        --disable-blink-features=AutomationControlled
-             实测关键：消除 ``navigator.webdriver=true`` 这一自动化特征。
-            没有它，带端口的浏览器会被风控识别，登录必失败。
-
-    刻意不使用 --enable-automation / --no-sandbox 等会暴露自动化的开关。
-    """
+    """以组件专用的数据目录启动兼容浏览器。"""
     exe = find_edge()
     if exe is None:
-        raise FileNotFoundError("未找到可用的 Chromium 浏览器，请安装 Edge、Chrome、Brave 或 Chromium")
+        raise FileNotFoundError("兼容浏览器不可用，请在设置中选择内置登录窗口")
 
     profile_dir.mkdir(parents=True, exist_ok=True)
     if not is_running(profile_dir):
@@ -97,7 +68,7 @@ def launch(profile_dir: Path,
         #    先确认同 profile 的旧进程退干净再启动。
         try:
             if list_profile_pids(profile_dir):
-                log.info("旧 Edge 实例还没退完，先收掉再起新的")
+                log.info("正在等待旧的兼容浏览器实例关闭")
                 close_profile_browser(profile_dir)
         except Exception as e:
             log.debug("清旧实例失败（不挡启动）：%s", e)
@@ -151,7 +122,7 @@ def launch(profile_dir: Path,
     if url:
         flags.append(url)
 
-    log.info("启动 Edge（headless=%s，指纹已净化）：%s", headless, exe)
+    log.info("启动兼容浏览器（headless=%s）", headless)
     return subprocess.Popen([str(exe), *flags],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
     )
@@ -165,7 +136,7 @@ def wait_for_port(profile_dir: Path, timeout: float = 45.0) -> int:
             if port:
                 return port
         time.sleep(0.4)
-    raise TimeoutError("等待 Edge 调试端口超时（浏览器可能未成功启动）")
+    raise TimeoutError("兼容浏览器启动超时，请重试或改用内置窗口")
 
 
 def terminate(popen_obj: subprocess.Popen | None) -> None:
@@ -248,7 +219,7 @@ def hard_reset(profile_dir: Path) -> None:
     """把同 profile 的残留清干净：进程 + 调试端口文件 + 单例锁。
 
     ★ 为什么必须做 ★
-      Edge 异常退出后会留下 DevToolsActivePort（里面是**上一次**的端口）
+      浏览器异常退出后会留下 DevToolsActivePort（里面是**上一次**的端口）
       和 SingletonLock。下一次启动要么直接退出，要么读端口读到旧的、
       连上去什么也没有 —— 表现出来就是「浏览器起了，但页面是空的」。
     """
@@ -290,18 +261,18 @@ def launch_supervised(profile_dir: Path, headless: bool = True,
         except Exception as e:
             last = e
             log.warning("浏览器第 %d 次启动失败：%s", i, e)
-    raise TimeoutError(f"Edge 连续 {tries} 次没起来：{last}")
+    raise TimeoutError(f"兼容浏览器连续 {tries} 次未能启动，{last}")
 
 
 def close_profile_browser(profile_dir: Path, timeout: float = 25.0) -> int:
-    """关闭属于本数据目录的 Edge（先尝试正常退出，超时后强制结束）。
+    """关闭属于本数据目录的兼容浏览器（先尝试正常退出，超时后强制结束）。
 
-    返回关闭的进程数。用户的日常 Edge 不受影响。
+    返回关闭的进程数。用户的日常浏览器不受影响。
     """
     pids = list_profile_pids(profile_dir)
     if not pids:
         return 0
-    log.info("关闭本数据目录的 Edge 进程：%s", pids)
+    log.info("关闭本数据目录的兼容浏览器进程：%s", pids)
     #  ★ 用 ctypes 直接杀，不用 taskkill —— 后者是外部程序，
     #    每个 pid 都要 spawn 一个（会闪黑框，且在某些场景会卡）。
     for pid in pids:
@@ -753,7 +724,7 @@ Page.request = property(_page_request)  # type: ignore[attr-defined]
 # ============================ 会话封装 ============================
 
 class Session:
-    """取数会话：连接到一个真实 Edge，复用一个标签页读取数据。
+    """取数会话复用组件的独立页面，默认使用内置窗口。
 
     与旧接口保持一致（open / page / close），便于上层直接调用。
     """
@@ -767,10 +738,22 @@ class Session:
         self._owned = False
 
     def open(self) -> "Session":
+        from . import browser, embedded_reader
         config.ensure_dirs()
+        if browser.use_embedded():
+            self._cdp = embedded_reader.Connection("school")
+            try:
+                tid, sid = self._cdp.create()
+                self._page = Page(self._cdp, sid, tid)
+                if not self.headless:
+                    self._cdp.show(tid)
+            except Exception:
+                self.close()
+                raise
+            return self
 
         if is_running(self.profile_dir):
-            log.info("复用已在运行的 Edge")
+            log.info("复用已在运行的兼容浏览器")
         else:
             self._proc = launch(self.profile_dir, headless=self.headless)
             self._owned = True
@@ -851,13 +834,16 @@ def check_logged_in(page: Page, settle_ms: int = 1500) -> bool:
 # ============================ 诊断 ============================
 
 def fingerprint() -> dict:
-    """采集当前浏览器指纹，用于确认没有被风控识别。"""
-    out: dict = {"edge": None, "running": False, "error": ""}
-    exe = find_edge()
-    out["edge"] = str(exe) if exe else None
-    if exe is None:
-        out["error"] = "未找到 msedge.exe"
-        return out
+    """检查当前读取会话的运行环境，不依赖系统默认浏览器。"""
+    from . import browser
+    embedded = browser.use_embedded()
+    out: dict = {"embedded": embedded, "edge": None, "running": False, "error": ""}
+    if not embedded:
+        exe = find_edge()
+        if exe is None:
+            out["error"] = "未选择可用的兼容浏览器"
+            return out
+        out["edge"] = str(exe)
 
     s = Session(headless=True)
     try:

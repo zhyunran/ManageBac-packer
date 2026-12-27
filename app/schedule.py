@@ -5,7 +5,7 @@
     ``Authorization: Bearer <JWT>``。该 token 存放在浏览器 localStorage 的
     ``persist:root`` → ``session`` → ``oAuthToken.accessToken``。
 
-    登录由**你自己**在真实 Edge 窗口里完成（见 schedule_login.py）；
+    交互式登录在组件自己的登录会话中完成。
     本模块只**读取** token 然后直接从 Python 发 HTTPS 请求，
     因此没有 CORS 问题，也不需要浏览器做中转。
 
@@ -33,7 +33,7 @@ from .models import Lesson, Schedule
 
 log = logging.getLogger(__name__)
 
-PROFILE = config.DATA_DIR / "schedule-profile"
+PROFILE = config.reader_profile(config.BROWSER, "schedule-profile")
 API = "https://api.seiue.com"
 WEB = "https://yly.seiue.com"
 
@@ -344,17 +344,21 @@ def read_session() -> dict:
     if saved:
         return saved
 
-    if not cdp.is_running(PROFILE):
-        #  不提示「请运行某个脚本」—— 由 autologin 自动处理
-        return {"error": "课表登录态不可用"}
-
-    port = cdp.read_devtools_port(PROFILE)
-    if not port:
-        return {"error": "找不到调试端口"}
+    from . import browser, embedded_reader
 
     conn = None
     try:
-        conn = cdp.CDP(port)
+        if browser.use_embedded():
+            if not embedded_reader.active("schedule"):
+                return {"error": "课表登录态不可用"}
+            conn = embedded_reader.Connection("schedule")
+        else:
+            if not cdp.is_running(PROFILE):
+                return {"error": "课表登录态不可用"}
+            port = cdp.read_devtools_port(PROFILE)
+            if not port:
+                return {"error": "课表登录窗口暂不可用"}
+            conn = cdp.CDP(port)
         pages = [t for t in conn.targets()
                  if t.get("type") == "page"
                  and "seiue" in (t.get("url") or "").lower()]

@@ -1,27 +1,4 @@
-"""打开网页 —— 带上我们自己的登录态，而不是甩给系统默认浏览器。
-
-要解决的问题
-------------
-原来点「打开 ManageBac」跳转过去，浏览器里还要再输一遍账号密码。
-原因：抓数据用的是组件自己的 profile（``data/browser-profile``），
-   而 ``webbrowser.open()`` 用的是系统默认浏览器 —— 两边登录态无关。
-
-现在的做法
-----------
-用**组件自己的 Edge profile** 打开链接 —— 那里已经登录过，
-所以点进去直接就是登录状态。
-
-不干扰你自己开的 Edge
----------------------
-用的是独立 profile（``data/browser-profile``），与你的日常 Edge 完全隔离。
-Edge 允许多个实例用不同 `--user-data-dir` 同时运行，互不影响。
-
-复用已经在跑的实例
-------------------
-如果组件自己的 Edge 已经开着（比如刚同步过 Teams），
-就直接连上去**新开一个标签**，而不是再起一个进程 ——
-否则会出现两个窗口，看着乱，也浪费资源。
-"""
+"""仅供组件内部的登录操作。普通外部网页由 system_browser 交给系统。"""
 from __future__ import annotations
 
 import json
@@ -55,7 +32,7 @@ def _instance_headless(port: int):
 
     ★★ 这就是「说打开了、其实什么都没发生」的根源 ★★
 
-      抓取用的 Edge 是 ``--headless`` 起的：它没有窗口。
+      兼容浏览器是 ``--headless`` 起的：它没有窗口。
       点「打开原网页」时我们通过 CDP 往里新开标签 —— 调用确实成功，
       接口如实返回「已打开」，但那个标签在一个**看不见的浏览器**里。
       界面上于是出现「提示打开了，屏幕毫无变化」。
@@ -135,7 +112,7 @@ def _focus_browser_window(profile_dir, pid_hint: int = 0,
       用户判断「有没有打开」只看屏幕，看不见就等于没打开。
 
     只认本 profile 的进程（cdp.list_profile_pids 按命令行匹配），
-    用户日常使用的 Edge 不会被碰。
+    不操作用户日常使用的浏览器。
     """
     try:
         import ctypes  # noqa: PLC0415
@@ -180,16 +157,16 @@ import urllib.parse  # noqa: E402
 
 
 def open_in_own_profile(url: str, reuse: bool = True) -> dict:
-    """用组件自己的 Chromium 浏览器配置打开链接。
+    """只用于需共享读取会话的用户登录页。"""
+    from . import browser, embedded_reader
+    if browser.use_embedded():
+        try:
+            ok = embedded_reader.open_login("teams", url)
+        except Exception as exc:
+            log.warning("打开组件登录窗口失败（%s）", type(exc).__name__)
+            ok = False
+        return {"ok": ok, "how": "embedded", "error": "" if ok else "未能打开组件登录窗口"}
 
-    返回 ``{ok, how}``：
-      - ``how='reused'``  复用已在跑的 Edge，新开标签
-      - ``how='launched'`` 新起了一个 Edge 进程
-      - ``how='no_edge'``  这台机器上没找到 Edge（调用方据此如实提示用户）
-      - ``ok=False``       其它失败（调用方可以退回系统浏览器）
-
-    reuse=False 时总是新起进程（用于「打开 Teams」这种希望有独立窗口的场景）。
-    """
     if not url:
         return {"ok": False, "how": "empty"}
 
@@ -209,7 +186,7 @@ def open_in_own_profile(url: str, reuse: bool = True) -> dict:
             headless = _instance_headless(port)
             if headless is True:
                 #  ★ 关键修复 ——
-                #    抓取用的 Edge 是 --headless 起的，没有窗口。
+                #    兼容浏览器是 --headless 起的，没有窗口。
                 #    往它里面开标签，接口会如实返回成功，但标签在
                 #    一个看不见的浏览器里：用户只看到「说打开了、屏幕没反应」。
                 #    同一个 user-data-dir 不能同时存在两个实例（Chromium 单实例锁），
@@ -249,7 +226,7 @@ def open_in_own_profile(url: str, reuse: bool = True) -> dict:
 
 
 def is_own_edge_running() -> bool:
-    """组件自己的 Edge 现在开着吗。"""
+    """组件的兼容浏览器现在开着吗。"""
     prof = config.BROWSER_PROFILE_DIR
     port = edge.read_devtools_port(prof)
     return bool(port) and edge.is_edge_running(prof)

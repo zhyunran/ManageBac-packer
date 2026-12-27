@@ -13,6 +13,8 @@ from datetime import date
 from pathlib import Path
 
 from . import config
+from .assessment import has_grade as _is_graded
+from .manual_done import key_for
 
 log = logging.getLogger(__name__)
 
@@ -41,12 +43,41 @@ def today_str() -> str:
 
 
 def _key(t: dict) -> str:
-    """任务的稳定标识。与 digest._task_key 保持同一套规则。"""
+    """优先按任务编号区分同名作业。旧快照可能只在链接里有编号。"""
     tid = t.get("id") or t.get("tid")
     if tid:
         return f"tid:{tid}"
-    return f"t:{(t.get('course') or '').strip()}|" \
-           f"{(t.get('title') or '').strip()}"
+    return key_for(t.get("url"), t.get("title"), t.get("course"))
+
+
+def _restore_task_keys(ledger: dict, previous_tasks: list[dict]) -> None:
+    """用上次的任务链接恢复旧台账的标识。同名任务曾被合并时只补旧基线。"""
+    if not any(key.startswith("t:") for key in ledger["base"]):
+        return
+    previous_names = {
+        _key(t): key_for("", t.get("title"), t.get("course")) for t in previous_tasks
+    }
+    migrated = set()
+    for section in ("base", "grades", "tasks"):
+        entries = ledger[section]
+        known = set(entries)
+        for key in list(entries):
+            if not key.startswith("t:"):
+                continue
+            item = entries[key]
+            stable = _key(item)
+            if stable.startswith("tid:"):
+                # 同一个编号改过名称时，取上一轮实际展示的那条，不依赖写入顺序。
+                if stable not in entries or (stable not in known and key == previous_names.get(stable)):
+                    entries[stable] = item
+                del entries[key]
+                if section == "base":
+                    migrated.add(key)
+    if migrated:
+        for previous in previous_tasks:
+            key = _key(previous)
+            if key.startswith("tid:") and key not in ledger["base"] and previous_names[key] in migrated:
+                ledger["base"][key] = _slim(previous)
 
 
 def _slim(t: dict) -> dict:
@@ -65,42 +96,11 @@ def _slim(t: dict) -> dict:
         "score_num": t.get("score_num"),
         "score_max": t.get("score_max"),
         "graded": bool(t.get("graded")),
+        "grade_unpublished": bool(t.get("grade_unpublished")),
         "submitted": bool(t.get("submitted")),
         "completed": bool(t.get("completed")),
         "has_attachment": bool(t.get("has_attachment")),
     }
-
-
-#  「没有分数」的占位文本 —— 名单与 scraper._apply_grade 保持一致。
-#  ★ 这些字符串会被写进 score 字段，但语义是「还没评分」，
-#    不能因为字段非空就当成有成绩（实测踩过：
-#    未评分的作业混进了「今日新成绩」列表，分数栏显示 Not Assessed Yet）。
-_PLACEHOLDER_SCORE = (
-    "not assessed", "not graded", "ungraded",
-    "not submitted", "n/a", "待评分", "未评分",
-)
-_DASH_SCORE = ("-", "—", "–")
-
-
-def _is_graded(t: dict) -> bool:
-    """这条任务算不算「有成绩」。
-
-    ★ 判据和 digest 一致：`graded` 为真**或** `score` 是**真分数**。
-      两个都要看 —— 有的任务给了分数文字但 graded 还是 false。
-
-    ★★ 但 `score` 非空 ≠ 有成绩 ★★
-      "Not Assessed Yet" 这类占位文本也会被写进 score。
-      不排除的话，未评分的作业会混进「今日新成绩」。
-    """
-    if t.get("graded"):
-        return True
-    s = (t.get("score") or "").strip()
-    if not s or s in _DASH_SCORE:
-        return False
-    low = s.lower()
-    if any(k in low for k in _PLACEHOLDER_SCORE):
-        return False
-    return True
 
 
 def _grade_val(t: dict):
@@ -264,6 +264,7 @@ def update(data: dict) -> dict:
             log.info("今日新增：建立今日基线（%d 条任务）", len(cur))
             return d
 
+        _restore_task_keys(d, data.get("previous_tasks") or [])
         base = d["base"]
 
         #  ★ 本轮疑似不完整：基线里有大量已评分，本轮却几乎没有 ★
@@ -376,7 +377,7 @@ def update(data: dict) -> dict:
         return d
 
 
-def drop_recalled(pairs) -> int:
+def drop_recalled(pairs, *, active_urls=()) -> int:
     """把「已被学校收回的成绩」从今日新增台账里撤掉。
 
     ★ 为什么需要：
@@ -388,9 +389,13 @@ def drop_recalled(pairs) -> int:
     targets = {((course or "").strip(), (title or "").strip()) for course, title in pairs or ()}
     if not targets:
         return 0
+    protected = {url for url in active_urls if url}
     with _lock:
         d = _load()
         def affected(item):
+            # 历史库的撤回通知只有课程名和标题，不要牵连仍在列表的同名任务。
+            if item.get("url") in protected:
+                return False
             course = (item.get("course") or "").strip()
             title = (item.get("title") or "").strip()
             return (course, title) in targets or (course, "*") in targets

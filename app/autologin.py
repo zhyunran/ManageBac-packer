@@ -522,36 +522,29 @@ def _schedule_login_browser(login: str, pwd: str, headless: bool,
                             wait_manual: bool = False) -> tuple[bool, str]:
     """用浏览器完成一次课表登录，成功后把 token 存下来。
 
-     关键设计：
-      · 用 `--disable-blink-features=AutomationControlled` 净化指纹
-      · 用 JS 往 React 输入框写值（不是模拟键鼠），不容易被识别
+    默认使用组件专用的课表窗口，兼容模式保留独立配置。
       · **先检查 JWT 是否过期** —— 过期就清掉 localStorage 强制重新登录，
         否则会「读到旧 token 就当成功」，实际一用就 401（踩过这个坑）
       · 无头模式失败 → 返回失败，由调用方决定要不要弹窗
       · `wait_manual=True` 时会**等**用户手动完成（最多 5 分钟）
     """
-    from . import cdp, schedule as sch
+    from . import browser, cdp, embedded_reader, schedule as sch
 
     profile = sch.PROFILE
     proc = None
     try:
-        #  ★ 受监督启动 ★
-        #    以前的写法是「起了就等端口」，可是 Edge 异常退出会留下旧的
-        #    DevToolsActivePort 和单例锁，新进程要么秒退、要么把旧端口读出来，
-        #    结果就是「浏览器开着、页面空的、找不到输入框」。
-        #    launch_supervised 每次尝试前先 hard_reset，失败自动重来。
         URL = "https://yly.seiue.com/"
-        if cdp.is_running(profile):
-            try:
-                port = cdp.wait_for_port(profile, timeout=15)
-            except Exception:
-                log.info("已有浏览器但端口读不到，重置后重新启动")
-                proc, port = cdp.launch_supervised(profile, headless=headless,
-                                                   url=URL)
+        if browser.use_embedded():
+            conn = embedded_reader.Connection("schedule")
         else:
-            proc, port = cdp.launch_supervised(profile, headless=headless,
-                                               url=URL)
-        conn = cdp.CDP(port)
+            if cdp.is_running(profile):
+                try:
+                    port = cdp.wait_for_port(profile, timeout=15)
+                except Exception:
+                    proc, port = cdp.launch_supervised(profile, headless=headless, url=URL)
+            else:
+                proc, port = cdp.launch_supervised(profile, headless=headless, url=URL)
+            conn = cdp.CDP(port)
 
         try:
             # 找到一个 seiue 的标签页；没有就打开一个
@@ -565,6 +558,8 @@ def _schedule_login_browser(login: str, pwd: str, headless: bool,
                 t = {"targetId": tid, "url": "https://yly.seiue.com/"}
 
             pg = cdp.Page(conn, conn.attach(t["targetId"]), t["targetId"])
+            if not headless and getattr(conn, "embedded", False):
+                conn.show(pg.tid)
             time.sleep(2.0)
 
             # ── ① 先看 localStorage 里有没有「还能用」的 token ──
@@ -612,7 +607,7 @@ def _schedule_login_browser(login: str, pwd: str, headless: bool,
                 if _i == 3:
                     log.info("登录页 8 秒内没有输入框，重载一次")
                     try:
-                        pg.call("Page.navigate", {"url": "https://yly.seiue.com/"})
+                        pg.goto(URL, timeout=8000)
                     except Exception:
                         pass
                 time.sleep(2.0)

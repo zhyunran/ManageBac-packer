@@ -29,13 +29,8 @@ import threading
 from datetime import date, datetime, timedelta
 
 from . import config
-
-try:  # 兼容两种入口（app.digest / digest）
-    from .gpa import LETTER_TO_GPA, percent_to_gpa, percent_to_letter
-except Exception:  # pragma: no cover
-    LETTER_TO_GPA = {}
-    percent_to_gpa = lambda p: 0.0  # noqa: E731
-    percent_to_letter = lambda p: ""  # noqa: E731
+from .assessment import has_grade
+from .gpa import aggregate, mean
 
 log = logging.getLogger("digest")
 
@@ -91,22 +86,6 @@ def is_workday(d: date | None = None) -> bool:
     return (d or date.today()).weekday() in WEEKDAYS
 
 
-def gpa_of(percent: float | None) -> float | None:
-    """百分制 → 4.0 GPA（换算表的唯一权威在 gpa.py，这里只是转发）。"""
-    if percent is None:
-        return None
-    return percent_to_gpa(percent)
-
-
-def letter_of(percent: float | None) -> str:
-    if percent is None:
-        return "—"
-    try:
-        return percent_to_letter(percent)
-    except Exception:
-        return ""
-
-
 # ---------------------------------------------------------------- 快照
 
 def _task_key(t: dict) -> str:
@@ -134,6 +113,7 @@ def _make_snapshot(data: dict) -> dict:
             "level": t.get("level", ""),
             "percent": t.get("percent"),
             "graded": bool(t.get("graded")),
+            "grade_unpublished": bool(t.get("grade_unpublished")),
             "submitted": bool(t.get("submitted")),
             "completed": bool(t.get("completed")),
             "late": bool(t.get("late")),
@@ -141,8 +121,8 @@ def _make_snapshot(data: dict) -> dict:
         }
 
     courses = {}
-    for c in (data.get("courses") or []):
-        courses[c.get("class_id", "")] = {
+    for i, c in enumerate(data.get("courses") or []):
+        courses[c.get("class_id") or f"row:{i}"] = {
             "name": c.get("name", ""),
             "percent": c.get("overall_percent"),
             "level": c.get("overall_level", ""),
@@ -161,35 +141,13 @@ def _make_snapshot(data: dict) -> dict:
 # ---------------------------------------------------------------- 计算
 
 def _overall_gpa(courses: dict) -> dict:
-    """总 GPA：逐门换算 grade points 再等权平均（主流口径）。
-
-    0.5.1 起：只有 IB 等级、没有百分比的课也计入（以前会漏）。
-    """
-    entries = [c for c in courses.values()
-               if c.get("percent") is not None or c.get("level")]
-    if not entries:
-        return {"gpa": None, "percent": None, "letter": "—", "count": 0}
-
-    gpas, pcts = [], []
-    for c in entries:
-        g = gpa_of(c.get("percent"))
-        if g is None and c.get("level"):
-            from .gpa import course_points, gpa_to_percent
-            g = course_points(level=c.get("level"))
-            if g is not None and c.get("percent") is None:
-                pcts.append(gpa_to_percent(g))
-        if g is not None:
-            gpas.append(g)
-        if c.get("percent") is not None:
-            pcts.append(c["percent"])
-    if not gpas:
-        return {"gpa": None, "percent": None, "letter": "—", "count": 0}
-    mean = sum(pcts) / len(pcts) if pcts else None
+    """与当前统计页共用逐门换算。百分数平均只取实际公布的分数。"""
+    entries = list(courses.values())
+    result = aggregate(entries)
     return {
-        "gpa": round(sum(gpas) / len(gpas), 2),
-        "percent": round(mean, 2) if mean is not None else None,
-        "letter": letter_of(mean),
-        "count": len(gpas),
+        "gpa": result["gpa"],
+        "percent": mean([c["percent"] for c in entries if c.get("percent") is not None]),
+        "count": result["count"],
     }
 
 
@@ -216,9 +174,7 @@ def _diff(prev: dict | None, cur: dict) -> dict:
             continue
 
         # ② 新增成绩（这次有分数/等级，上次没有）
-        had = bool(old.get("graded")) or bool(old.get("score"))
-        has = bool(t.get("graded")) or bool(t.get("score"))
-        if has and not had:
+        if has_grade(t) and not has_grade(old):
             new_grades.append(t)
 
         # ③ 新完成（上次未完成，这次完成）
@@ -257,7 +213,7 @@ def build(data: dict) -> dict:
         changes = _diff(prev, cur)
         gpa = _overall_gpa(cur["courses"])
 
-        # 上次的 GPA（用于显示变化趋势）
+        # 兼容旧版晚报，gpa_delta 是百分制均分之差。
         prev_gpa = None
         if prev:
             prev_gpa = _overall_gpa(prev.get("courses") or {})
@@ -273,6 +229,9 @@ def build(data: dict) -> dict:
             "weekday": WEEKDAY_CN[d.weekday()],
             "generated": now_str(),
             "first_run": changes["first_run"],
+            # 只存生成当时的原始等级。保留空位，之后切换查看方式也有正确的总门数。
+            "course_levels": [c.get("level", "") for c in cur["courses"].values()],
+            "partial": data.get("status") == "partial",
             "gpa": gpa,
             "gpa_delta": delta,
             "new_tasks": changes["new_tasks"][:40],

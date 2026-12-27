@@ -1205,7 +1205,7 @@ def _self_test() -> int:
     chk(looks_like_login("login.microsoftonline.com", "", ""),
         "识别 login.microsoftonline.com")
     chk(looks_like_login("", "登录到您的帐户",
-                         "ryan@x.com 让我们来保护帐户安全 密码"),
+                         "示例账号 让我们来保护帐户安全 密码"),
         "识别「登录到您的帐户」")
     chk(not looks_like_login("beijing101-my.sharepoint.com",
                              "EC Roster 9.18.pdf", ""),

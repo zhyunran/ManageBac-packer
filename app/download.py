@@ -28,7 +28,7 @@ from . import cdp, config
 
 log = logging.getLogger(__name__)
 
-DESKTOP_NAME = "学校资料"
+DESKTOP_NAME = "ManageBac 资料"
 
 _SAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -95,9 +95,10 @@ def desktop_dir() -> Path:
         import ctypes
 
         buf = ctypes.create_unicode_buffer(260)
-        ctypes.windll.shell32.SHGetFolderPathW(None, 0, None, 0, buf)
+        # CSIDL_DESKTOPDIRECTORY 返回当前用户实际使用的桌面。
+        status = ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf)
         d = Path(buf.value)
-        if d.exists():
+        if status == 0 and d.is_absolute() and d.is_dir():
             return d
     except Exception:
         pass
@@ -109,7 +110,8 @@ def download_root() -> Path:
 
 
 def materials_root(course: str = "") -> Path:
-    root = download_root() / "资料"
+    # 复用桌面上已有的课程目录，保留原网站的子目录。
+    root = download_root()
     return root / safe_name(course) if course else root
 
 
@@ -120,8 +122,12 @@ def assignment_root(tid: str = "", title: str = "") -> Path:
     return root / (f"{safe_name(title)[:60].rstrip(' .')} ({tid})" if title else f"作业 {tid}")
 
 
+def teams_root() -> Path:
+    return download_root() / "Teams 附件"
+
+
 def ec_download_root() -> Path:
-    return download_root() / "Teams 附件" / "English Corner"
+    return teams_root() / "English Corner"
 
 
 def safe_name(name: str, fallback: str = "file") -> str:
@@ -462,7 +468,7 @@ def task_attachments(cid: str, tid: str) -> list[dict]:
 def download_task(cid: str, tid: str, title: str = "") -> dict:
     """下载某个任务的**全部附件**（供 UI 一键调用）。
 
-    保存到桌面「学校资料」的「作业」。
+    保存到桌面「ManageBac 资料」的「作业」。
     """
     items = task_attachments(cid, tid)
     if not items:
@@ -500,13 +506,16 @@ def download_files(cid: str, cid_name: str = "") -> dict:
     }
 
 
-def open_folder(path: str) -> None:
-    """在资源管理器中打开文件夹。"""
-    try:
-        import subprocess
+def open_folder(path: str = "") -> None:
+    """常驻入口打开下载根目录，完成提示打开实际保存目录。"""
+    import os
 
-        p = Path(path)
-        target = p if p.exists() else p.parent
-        subprocess.Popen(["explorer", str(target)])
-    except Exception as e:
-        log.warning("打开文件夹失败：%s", e)
+    root = download_root()
+    if path:
+        target = Path(path).resolve()
+        if not target.is_relative_to(root.resolve()) or not target.is_dir():
+            raise FileNotFoundError("下载文件夹不存在或已经移动")
+    else:
+        root.mkdir(parents=True, exist_ok=True)
+        target = root
+    os.startfile(str(target))  # noqa: S606

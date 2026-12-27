@@ -356,7 +356,7 @@ window.pywebview = {{
        测「测试登录」时：账号里含 "bad" 就模拟失败，否则成功。 */
     setup_status: () => Promise.resolve({{
       need_setup: new URLSearchParams(location.search).has('setup'),
-      data_dir: 'C:/Users/me/AppData/Local/ManageBac-packer',
+      data_dir: 'C:/Demo/AppData/Local/ManageBac-packer',
       frozen: true
     }}),
     test_login: (login, password, url) => new Promise(res => setTimeout(() => res(String(login).includes('bad')
@@ -364,13 +364,13 @@ window.pywebview = {{
         : {{ok:true, message:'登录成功'}}),
       900)),
     save_setup: () => Promise.resolve({{
-      ok:true, path:'C:/Users/me/AppData/Local/ManageBac-packer/credentials.json'
+      ok:true, path:'C:/Demo/AppData/Local/ManageBac-packer/credentials.json'
     }}),
     /*  开机自启：预览里模拟一台「支持但还没装」的 Windows。
         用 localStorage 记住开关，这样点一下能看到状态变化。 */
     autostart_status: () => Promise.resolve({{
       installed: localStorage.getItem('mb.preview.autostart') === '1',
-      path: 'C:/Users/me/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/ManageBac-packer 预热.lnk',
+      path: 'C:/Demo/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/ManageBac-packer 预热.lnk',
       supported: true
     }}),
     autostart_install: () => {{
@@ -470,7 +470,7 @@ window.pywebview = {{
        ]}},
       {{kind:'ec', title:'English Corner roster - Week 3',
        date:'2026-09-14', timeLabel:'9/14 10:46',
-       team:'Beijing 101 High School', channel:'ENGLISH CORNER ROSTER',
+       team:'Example High School', channel:'ENGLISH CORNER ROSTER',
        author:'Ms. Wang',
        text:'This week EC is in B-203. Group A arrives 12:30.',
        replyCount:0, attachments:[{{name:'EC_week3.pdf'}}],
@@ -479,7 +479,7 @@ window.pywebview = {{
        replies:[]}},
       {{kind:'post', title:'House points!',
        date:'2026-09-14', timeLabel:'9/14 10:30',
-       team:'Beijing 101 High School', channel:'House points!',
+       team:'Example High School', channel:'House points!',
        author:'Zane Hickman',
        text:'Alan Liu (Phoenix), Frank Zhang (Qilin), Mabel Zhang (Thunderbird) - 10 points each.',
        replyCount:0, attachments:[], replies:[]}}
@@ -504,17 +504,17 @@ window.pywebview = {{
     digest_read: () => Promise.resolve({{ok:true}}),
     backup_status: () => Promise.resolve({{
       ok:true, manual_done:3, digests:5, grade_history:128,
-      export_dir:'C:/Users/me/Desktop', max_mb:20, version:1
+      export_dir:'C:/Demo/Desktop', max_mb:20, version:1
     }}),
     backup_export: () => Promise.resolve({{
-      ok:true, path:'C:/Users/me/Desktop/ManageBac-备份-20260920-1200.json',
+      ok:true, path:'C:/Demo/Desktop/ManageBac-备份-20260920-1200.json',
       counts:{{manual_done:3,digests:5,grade_history:128}}, bytes:8421
     }}),
     backup_import: () => Promise.resolve({{
       ok:true, manual_done:3, digests:5, grade_history:128,
       backup_before:'D:/x/data/_before_import_x', merged:true
     }}),
-    pick_backup_file: () => new Promise(res => setTimeout(() => res('C:/Users/me/Desktop/ManageBac-备份-20260920-1200.json'),
+    pick_backup_file: () => new Promise(res => setTimeout(() => res('C:/Demo/Desktop/ManageBac-备份-20260920-1200.json'),
       300)),
   }}
 }};
